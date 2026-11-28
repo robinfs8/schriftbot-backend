@@ -1800,11 +1800,6 @@ app.get("/admin/dashboard", async (req, res) => {
             gekuendigt,
           },
           nutzung: {
-            aufrufeGesamt: site.total_page_views || 0,
-            aufrufeProTag: tage.map((tag) => ({
-              tag,
-              wert: site.daily_views?.[tag] || 0,
-            })),
             pdfGesamt: downloads.pdf_downloads || 0,
             bildGesamt: downloads.image_downloads || 0,
             downloadsProTag: tage.map((tag) => ({
