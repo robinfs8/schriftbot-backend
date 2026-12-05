@@ -122,6 +122,20 @@ app.post(
           console.log(`🧪 Testphase gestartet für User ${uid}`);
         }
 
+        const ab = abAusMetadata(session.metadata);
+        if (ab) {
+          const priceId = sessionWithItems.line_items.data[0].price.id;
+          const tarif = priceId === STRIPE_PRICE_JAHR ? "jahr" : "monat";
+          await zaehleAb(ab, {
+            abgeschlossen: 1,
+            [session.metadata?.testphase === "ja" ? `testphasen_${tarif}` : `kaeufe_${tarif}`]: 1,
+          });
+          await db.collection("users").doc(uid).set(
+            { abTest: ab.test, abVariante: ab.variante },
+            { merge: true }
+          );
+        }
+
         if (session.mode === "subscription") {
           await sendeVertragsbestaetigung(session, sessionWithItems, uid);
         }
@@ -136,6 +150,12 @@ app.post(
     // =============================================================================
     if (event.type === "invoice.paid") {
       const invoice = event.data.object;
+
+      try {
+        await zaehleAbRechnung(invoice);
+      } catch (err) {
+        console.error("⚠️ A/B-Zählung fehlgeschlagen:", err);
+      }
 
       if (invoice.billing_reason === "subscription_create")
         return res.json({ received: true });
@@ -656,95 +676,8 @@ app.post("/refund-download-credit", async (req, res) => {
   }
 });
 
-// =============================================================================
-// SPIELE-MÜNZEN
-// -----------------------------------------------------------------------------
-// 10 Münzen = 1 Download. Solange der Browser gameCoins selbst schreiben
-// durfte, war das ein zweiter Weg zu beliebig vielen Credits. Gespielt wird
-// zwar im Browser, die Münzzahl einer Runde lässt sich also nicht beweisen —
-// aber begrenzen: höchstens MAX_COINS_PER_GAME pro Runde, frühestens alle
-// COIN_AWARD_MIN_INTERVAL_MS eine Runde, höchstens COINS_PER_DAY am Tag.
-// Das stört niemanden, der wirklich spielt, und deckelt ein Skript.
-// =============================================================================
-const COINS_PER_PDF = 10;
-const MAX_COINS_PER_GAME = 50;
-const COIN_AWARD_MIN_INTERVAL_MS = 10 * 1000;
-const COINS_PER_DAY = 200;
-
-app.post("/award-coins", async (req, res) => {
-  const uid = await uidFromOptionalToken(req);
-  if (!uid) return res.status(401).json({ error: "Nicht autorisiert" });
-
-  const requested = Math.max(
-    0,
-    Math.min(MAX_COINS_PER_GAME, Math.floor(Number(req.body?.coins) || 0))
-  );
-  const userRef = db.collection("users").doc(uid);
-
-  try {
-    const result = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(userRef);
-      if (!snap.exists) return { awarded: 0, coins: 0, reason: "no-account" };
-
-      const data = snap.data();
-      const coins = data.gameCoins || 0;
-      const now = Date.now();
-
-      if (now - (data.coinsAwardedAt || 0) < COIN_AWARD_MIN_INTERVAL_MS) {
-        return { awarded: 0, coins, reason: "too-fast" };
-      }
-
-      const today = new Date(now).toISOString().slice(0, 10);
-      const awardedToday =
-        data.coinsAwardedDay === today ? data.coinsAwardedToday || 0 : 0;
-      const awarded = Math.min(requested, COINS_PER_DAY - awardedToday);
-      if (awarded <= 0) {
-        return { awarded: 0, coins, reason: requested ? "daily-limit" : "nothing" };
-      }
-
-      tx.update(userRef, {
-        gameCoins: coins + awarded,
-        coinsAwardedAt: now,
-        coinsAwardedDay: today,
-        coinsAwardedToday: awardedToday + awarded,
-      });
-      return { awarded, coins: coins + awarded, reason: "awarded" };
-    });
-    res.json(result);
-  } catch (err) {
-    console.error("❌ Fehler bei /award-coins:", err);
-    res.status(500).json({ error: "Münzen gutschreiben fehlgeschlagen" });
-  }
-});
-
-app.post("/redeem-coins", async (req, res) => {
-  const uid = await uidFromOptionalToken(req);
-  if (!uid) return res.status(401).json({ error: "Nicht autorisiert" });
-
-  const userRef = db.collection("users").doc(uid);
-
-  try {
-    const result = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(userRef);
-      if (!snap.exists) return { redeemedCredits: 0, coins: 0 };
-
-      const total = snap.data().gameCoins || 0;
-      const redeemedCredits = Math.floor(total / COINS_PER_PDF);
-      if (redeemedCredits === 0) return { redeemedCredits: 0, coins: total };
-
-      const rest = total % COINS_PER_PDF;
-      tx.update(userRef, {
-        gameCoins: rest,
-        credits: admin.firestore.FieldValue.increment(redeemedCredits),
-      });
-      return { redeemedCredits, coins: rest };
-    });
-    res.json(result);
-  } catch (err) {
-    console.error("❌ Fehler bei /redeem-coins:", err);
-    res.status(500).json({ error: "Münzen einlösen fehlgeschlagen" });
-  }
-});
+// Spiele-Münzen (/award-coins, /redeem-coins) sind mit den Minispielen
+// entfernt. Ohne die Spiele waren sie nur noch ein Weg zu Gratis-Downloads.
 
 // =============================================================================
 // KI TEXT UMSCHREIBEN
@@ -805,6 +738,53 @@ app.post("/rewrite-text", async (req, res) => {
 });
 
 // =============================================================================
+// A/B-TEST DER BEZAHLSCHRANKE (Frontend: src/abTest.js)
+// -----------------------------------------------------------------------------
+// Die Variante reist als Metadata durch Stripe (Session + Abo). Hier wird
+// gezählt, was nur der Server sicher weiß: abgeschlossene Checkouts,
+// gestartete Testphasen, Käufe und echter Umsatz (jede bezahlte Rechnung,
+// auch die erste nach der Testphase und alle Verlängerungen).
+// metrics/ab_tests → { <test>: { <A|B>: { feld: zahl } } }
+// =============================================================================
+const STRIPE_PRICE_JAHR = process.env.STRIPE_PRICE_JAHR || "";
+
+function abAusMetadata(meta) {
+  const test = meta?.ab_test;
+  const variante = meta?.ab_variante;
+  if (!test || !/^[a-z0-9_]{1,30}$/i.test(test) || !/^[AB]$/.test(variante || "")) {
+    return null;
+  }
+  return { test, variante };
+}
+
+async function zaehleAb(ab, felder) {
+  if (!ab) return;
+  const inc = {};
+  for (const [feld, wert] of Object.entries(felder)) {
+    inc[feld] = admin.firestore.FieldValue.increment(wert);
+  }
+  await db
+    .collection("metrics")
+    .doc("ab_tests")
+    .set({ [ab.test]: { [ab.variante]: inc } }, { merge: true });
+}
+
+// Jede Rechnung nur einmal zählen, auch wenn Stripe den Webhook wiederholt.
+async function zaehleAbRechnung(invoice) {
+  const ab = abAusMetadata(invoice.parent?.subscription_details?.metadata);
+  if (!ab || !(invoice.amount_paid > 0)) return;
+  try {
+    await db
+      .collection("abZahlungen")
+      .doc(invoice.id)
+      .create({ ...ab, cent: invoice.amount_paid, at: new Date().toISOString() });
+  } catch {
+    return; // schon gezählt
+  }
+  await zaehleAb(ab, { zahlungen: 1, umsatzCent: invoice.amount_paid });
+}
+
+// =============================================================================
 // CHECKOUT SESSION ERSTELLEN
 // =============================================================================
 // Testphase „eigene Handschrift 7 Tage kostenlos": läuft über den normalen
@@ -812,12 +792,17 @@ app.post("/rewrite-text", async (req, res) => {
 const TRIAL_DAYS = 7;
 const TRIAL_PRICE_IDS = [
   "price_1UCIXb49gql0qC52MBbmP1fx", // Unlimited Abo 3,99 (eigene Handschrift)
+  ...(STRIPE_PRICE_JAHR ? [STRIPE_PRICE_JAHR] : []), // Unlimited Jahr 19,99 (A/B-Test B)
 ];
 
 app.post("/create-checkout-session", async (req, res) => {
   try {
     console.log("📥 Checkout Request:", req.body);
     const { uid, email, priceId, widerrufsverzicht, consent, trial } = req.body;
+    const ab = abAusMetadata({
+      ab_test: req.body?.ab?.test,
+      ab_variante: req.body?.ab?.variante,
+    });
 
     // 1. Validierung
     if (!priceId || !uid || !email) {
@@ -893,6 +878,7 @@ app.post("/create-checkout-session", async (req, res) => {
       "price_1TWfSw49gql0qC52RvoMi6b0", // Schriftbot Pass ABo (6,49) - ANker auf Schriftbot Unlimited
       "price_1TC3qW49gql0qC52CHtSeLWb", // Schriftbot Starter 2,99/moant
       "price_1UCIXb49gql0qC52MBbmP1fx", // NEU: Unlimited Abo 3,99 (eigene Handschrift)
+      ...(STRIPE_PRICE_JAHR ? [STRIPE_PRICE_JAHR] : []), // Unlimited Jahr 19,99
     ];
 
     const isSubscription = subscriptionPriceIds.includes(priceId);
@@ -915,13 +901,18 @@ app.post("/create-checkout-session", async (req, res) => {
         agb_zugestimmt: "ja",
         einwilligung_version: String(consent?.version || "unversioniert"),
         ...(trial === true && { testphase: "ja" }),
+        ...(ab && { ab_test: ab.test, ab_variante: ab.variante }),
       },
     };
 
     // 4. Spezifische Daten je nach Modus hinzufügen
     if (isSubscription) {
       sessionOptions.subscription_data = {
-        metadata: { uid }, // Wichtig für Subscriptions
+        metadata: {
+          uid, // Wichtig für Subscriptions
+          // Damit jede spätere Rechnung ihrer Testvariante zugeordnet wird.
+          ...(ab && { ab_test: ab.test, ab_variante: ab.variante }),
+        },
       };
       // Stripe fragt die Zahlungsart trotzdem ab und bucht erst nach Ablauf
       // der Testphase ab. Wer vorher kündigt, zahlt nichts.
@@ -1460,7 +1451,7 @@ app.post("/delete-user-data", async (req, res) => {
       // sehr persönliches Merkmal. Deshalb hier ausdrücklich einsammeln.
       await loescheUnterordner(userRef);
       await userRef.delete();
-      // Bewertung und Ranglisten-Einträge hängen nicht am Nutzerdokument,
+      // Bewertung und (alte) Ranglisten-Einträge hängen nicht am Nutzerdokument,
       // gehören aber genauso zum Konto (Datenschutzerklärung Ziffern 9, 10).
       await db.collection("feedback").doc(uid).delete();
       const spiele = await db.collection("leaderboards").listDocuments();
@@ -1690,6 +1681,136 @@ async function eingangsListe(name, felder) {
   });
 }
 
+// Gratis-Downloads und Mehrfachkonten: die Konten der letzten 30 Tage,
+// nur die nötigen Felder. Namen und E-Mails verlassen den Server nicht im
+// Klartext — gezeigt werden Zählungen und gekürzte Initialen.
+const GRATIS_TAGE = 30;
+const ohnePlan = (u) => !u.isUnlimited && (!u.plan || u.plan === "expired");
+
+function emailBasis(email) {
+  if (!email || !email.includes("@")) return null;
+  let [lokal, domain] = email.toLowerCase().split("@");
+  lokal = lokal.split("+")[0];
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    lokal = lokal.replace(/\./g, "");
+    domain = "gmail.com";
+  }
+  lokal = lokal.replace(/\d+$/, ""); // max123, max124 → max
+  return lokal.length >= 3 ? `${lokal}@${domain}` : null;
+}
+
+const initialen = (name) =>
+  name
+    .split(/\s+/)
+    .map((teil) => `${teil[0].toUpperCase()}.`)
+    .join(" ");
+
+function gruppenAuswerten(konten, schluessel) {
+  const gruppen = new Map();
+  for (const k of konten) {
+    const key = schluessel(k);
+    if (!key) continue;
+    if (!gruppen.has(key)) gruppen.set(key, []);
+    gruppen.get(key).push(k);
+  }
+  const mehrfach = [...gruppen.entries()].filter(([, g]) => g.length > 1);
+  const konto = mehrfach.reduce((n, [, g]) => n + g.length, 0);
+  return {
+    gruppen: mehrfach.length,
+    konten: konto,
+    // Gratis-Gutschriften, die über das erste Konto einer Gruppe hinausgehen
+    zusaetzlicheGratis: mehrfach.reduce(
+      (n, [, g]) => n + Math.max(0, g.filter((k) => k.freeDownloadsGranted > 0).length - 1),
+      0
+    ),
+    groessen: mehrfach.reduce((m, [, g]) => {
+      const b = g.length >= 10 ? "10+" : g.length >= 5 ? "5–9" : String(g.length);
+      m[b] = (m[b] || 0) + 1;
+      return m;
+    }, {}),
+    top: mehrfach
+      .sort((a, b) => b[1].length - a[1].length)
+      .slice(0, 10)
+      .map(([key, g]) => ({
+        kennung: key.includes("@") ? `${key.slice(0, 2)}…@${key.split("@")[1]}` : initialen(key),
+        konten: g.length,
+        gratis: g.filter((k) => k.freeDownloadsGranted > 0).length,
+        bezahlt: g.filter((k) => !ohnePlan(k)).length,
+      })),
+  };
+}
+
+async function gratisAnalyse() {
+  const seit = new Date(Date.now() - GRATIS_TAGE * 864e5);
+  const [kohorteSnap, gratisGesamt, gedrosseltGesamt, netzeSnap] = await Promise.all([
+    db
+      .collection("users")
+      .where("createdAt", ">=", seit)
+      .select("email", "name", "credits", "freeDownloadsGranted", "freeDownloadsPending", "plan", "isUnlimited", "trialStartedAt")
+      .get(),
+    db.collection("users").where("freeDownloadsGranted", ">", 0).count().get(),
+    db.collection("users").where("freeDownloadsPending", "==", true).count().get(),
+    db.collection("downloadGrantNetworks").select("count").get(),
+  ]);
+
+  const konten = kohorteSnap.docs.map((d) => d.data());
+  const gratis = konten.filter((k) => k.freeDownloadsGranted > 0);
+  const gratisOhneAbo = gratis.filter(ohnePlan);
+  const netze = netzeSnap.docs.map((d) => d.data().count || 0);
+
+  return {
+    tage: GRATIS_TAGE,
+    gesamt: {
+      gratisErhalten: gratisGesamt.data().count,
+      gedrosselt: gedrosseltGesamt.data().count,
+    },
+    kohorte: {
+      neu: konten.length,
+      gratisErhalten: gratis.length,
+      gedrosselt: konten.filter((k) => k.freeDownloadsPending === true).length,
+      alleVerbraucht: gratisOhneAbo.filter((k) => (k.credits || 0) === 0).length,
+      teilweise: gratisOhneAbo.filter((k) => (k.credits || 0) > 0 && (k.credits || 0) < k.freeDownloadsGranted).length,
+      ungenutzt: gratisOhneAbo.filter((k) => (k.credits || 0) >= k.freeDownloadsGranted).length,
+      testphase: konten.filter((k) => k.trialStartedAt).length,
+      bezahlt: konten.filter((k) => !ohnePlan(k)).length,
+    },
+    gleicherName: gruppenAuswerten(konten, (k) => {
+      const n = (k.name || "").trim().toLowerCase().replace(/\s+/g, " ");
+      return n.split(" ").length >= 2 ? n : null;
+    }),
+    aehnlicheEmail: gruppenAuswerten(konten, (k) => emailBasis(k.email)),
+    netze: {
+      anzahl: netze.length,
+      amLimit: netze.filter((c) => c >= GRANTS_PER_NETWORK_PER_DAY).length,
+      limit: GRANTS_PER_NETWORK_PER_DAY,
+    },
+  };
+}
+
+function abAuswertung(site, abDoc) {
+  const test = "paywall1";
+  const zaehler = abDoc?.[test] || {};
+  return {
+    test,
+    varianten: ["A", "B"].map((v) => {
+      const z = zaehler[v] || {};
+      const gesehen = site[`ab_${test}_${v}_gesehen`] || 0;
+      return {
+        variante: v,
+        gesehen,
+        checkout: site[`ab_${test}_${v}_checkout`] || 0,
+        abgeschlossen: z.abgeschlossen || 0,
+        testphasen: (z.testphasen_monat || 0) + (z.testphasen_jahr || 0),
+        kaeufe: (z.kaeufe_monat || 0) + (z.kaeufe_jahr || 0),
+        jahr: (z.testphasen_jahr || 0) + (z.kaeufe_jahr || 0),
+        zahlungen: z.zahlungen || 0,
+        umsatzCent: z.umsatzCent || 0,
+        centProGesehen: gesehen > 0 ? Math.round((z.umsatzCent || 0) / gesehen) : 0,
+      };
+    }),
+  };
+}
+
 app.get("/admin/dashboard", async (req, res) => {
   const uid = await uidFromOptionalToken(req);
   if (!uid || !ADMIN_UIDS.includes(uid)) {
@@ -1716,6 +1837,8 @@ app.get("/admin/dashboard", async (req, res) => {
         trials,
         widerrufe,
         kuendigungen,
+        abSnap,
+        gratis,
       ] = await Promise.all([
         db.collection("metrics").doc("site_stats").get(),
         db.collection("metrics").doc("download_stats").get(),
@@ -1756,6 +1879,11 @@ app.get("/admin/dashboard", async (req, res) => {
           "stripeStatus",
           "bestaetigung",
         ]),
+        db.collection("metrics").doc("ab_tests").get(),
+        gratisAnalyse().catch((err) => {
+          console.error("Gratis-Analyse fehlgeschlagen:", err);
+          return null;
+        }),
       ]);
 
       const site = siteSnap.data() || {};
@@ -1820,6 +1948,8 @@ app.get("/admin/dashboard", async (req, res) => {
           },
           widerrufe,
           kuendigungen,
+          abTest: abAuswertung(site, abSnap.data()),
+          gratis,
         },
       };
     }

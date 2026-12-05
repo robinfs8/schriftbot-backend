@@ -35,7 +35,7 @@ const AGB_TEXT = `§ 1 Geltungsbereich
 
 (1) Schriftbot ist ein webbasierter Dienst, mit dem der Kunde Texte als handschriftähnliches Schriftbild darstellen und als PDF-, Bild- oder GoodNotes-Datei herunterladen kann.
 
-(2) Editor und Vorschau können ohne Abonnement unentgeltlich genutzt werden. Für das Herunterladen von Dateien ist ein Kundenkonto erforderlich. Der Anbieter kann angemeldeten Kunden ohne Abonnement eine begrenzte Zahl unentgeltlicher Downloads gewähren, etwa als Startguthaben oder im Austausch gegen in den Spielen gesammelte Münzen. Ein Anspruch auf unentgeltliche Leistungen besteht nicht.
+(2) Editor und Vorschau können ohne Abonnement unentgeltlich genutzt werden. Für das Herunterladen von Dateien ist ein Kundenkonto erforderlich. Der Anbieter kann angemeldeten Kunden ohne Abonnement eine begrenzte Zahl unentgeltlicher Downloads gewähren, etwa als Startguthaben. Ein Anspruch auf unentgeltliche Leistungen besteht nicht.
 
 (3) Kostenpflichtige Leistungen werden als Monatsabonnement in verschiedenen Tarifen angeboten. Der Leistungsumfang des jeweiligen Tarifs ergibt sich aus der Tarifbeschreibung auf der Website und der Bestellübersicht zum Zeitpunkt der Bestellung.
 
