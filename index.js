@@ -28,6 +28,15 @@ const db = admin.firestore();
 
 app.use(cors());
 
+// VORÜBERGEHEND: Wartung (Firestore-Tageskontingent aufgebraucht). Keine
+// neuen Käufe, keine Downloads. Der Stripe-Webhook bleibt offen — Stripe
+// wiederholt fehlgeschlagene Zustellungen bis zu 3 Tage lang.
+const WARTUNG = true;
+app.use((req, res, next) => {
+  if (!WARTUNG || req.method === "GET" || req.path.startsWith("/webhook")) return next();
+  return res.status(503).json({ error: "Wartungsarbeiten — bitte später erneut versuchen." });
+});
+
 // CVE-2026-111497: Brotli-Decoder in Node < 24.22.1 ist per RCE angreifbar.
 // Komprimierte Request-Bodies ablehnen, bevor express.json/raw sie entpacken.
 app.use((req, res, next) => {
@@ -1672,7 +1681,9 @@ app.get("/ratings-summary", async (req, res) => {
 // Stripe am Abo.
 // =============================================================================
 const ADMIN_UIDS = ["Z6VuBXz4RFfQUYBvqhKIZDND2T93"];
-const DASHBOARD_TTL_MS = 5 * 60 * 1000;
+// Firestore-Gratiskontingent: 50.000 Lesevorgänge pro Tag. Das Dashboard
+// liest ganze Sammlungen — deshalb lange Caches und Zählabfragen.
+const DASHBOARD_TTL_MS = 30 * 60 * 1000;
 const DASHBOARD_DAYS = 30;
 let dashboardCache = null; // { at, body }
 
@@ -1837,7 +1848,12 @@ async function eingangsListe(name, felder) {
 // Gratis-Downloads und Mehrfachkonten: die Konten der letzten 30 Tage,
 // nur die nötigen Felder. Namen und E-Mails verlassen den Server nicht im
 // Klartext — gezeigt werden Zählungen und gekürzte Initialen.
-const GRATIS_TAGE = 30;
+// Die Kohorte wird Konto für Konto gelesen (für Namens- und E-Mail-Gruppen).
+// Bei vielen Anmeldungen sind das Tausende Lesevorgänge — darum nur 3 Tage
+// und höchstens alle 6 Stunden neu, auch beim Neu-laden-Knopf nicht öfter.
+const GRATIS_TAGE = 3;
+const GRATIS_TTL_MS = 6 * 60 * 60 * 1000;
+let gratisCache = null; // { at, wert }
 const ohnePlan = (u) => !u.isUnlimited && (!u.plan || u.plan === "expired");
 
 function emailBasis(email) {
@@ -1894,8 +1910,18 @@ function gruppenAuswerten(konten, schluessel) {
 }
 
 async function gratisAnalyse() {
+  if (gratisCache && Date.now() - gratisCache.at < GRATIS_TTL_MS) {
+    return gratisCache.wert;
+  }
+  const wert = await gratisAnalyseLesen();
+  gratisCache = { at: Date.now(), wert };
+  return wert;
+}
+
+async function gratisAnalyseLesen() {
   const seit = new Date(Date.now() - GRATIS_TAGE * 864e5);
-  const [kohorteSnap, gratisGesamt, gedrosseltGesamt, netzeSnap] = await Promise.all([
+  const netze = db.collection("downloadGrantNetworks");
+  const [kohorteSnap, gratisGesamt, gedrosseltGesamt, netzeGesamt, netzeAmLimit] = await Promise.all([
     db
       .collection("users")
       .where("createdAt", ">=", seit)
@@ -1903,13 +1929,13 @@ async function gratisAnalyse() {
       .get(),
     db.collection("users").where("freeDownloadsGranted", ">", 0).count().get(),
     db.collection("users").where("freeDownloadsPending", "==", true).count().get(),
-    db.collection("downloadGrantNetworks").select("count").get(),
+    netze.count().get(),
+    netze.where("count", ">=", GRANTS_PER_NETWORK_PER_DAY).count().get(),
   ]);
 
   const konten = kohorteSnap.docs.map((d) => d.data());
   const gratis = konten.filter((k) => k.freeDownloadsGranted > 0);
   const gratisOhneAbo = gratis.filter(ohnePlan);
-  const netze = netzeSnap.docs.map((d) => d.data().count || 0);
 
   return {
     tage: GRATIS_TAGE,
@@ -1933,8 +1959,8 @@ async function gratisAnalyse() {
     }),
     aehnlicheEmail: gruppenAuswerten(konten, (k) => emailBasis(k.email)),
     netze: {
-      anzahl: netze.length,
-      amLimit: netze.filter((c) => c >= GRANTS_PER_NETWORK_PER_DAY).length,
+      anzahl: netzeGesamt.data().count,
+      amLimit: netzeAmLimit.data().count,
       limit: GRANTS_PER_NETWORK_PER_DAY,
     },
   };
