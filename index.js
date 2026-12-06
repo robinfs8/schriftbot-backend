@@ -333,22 +333,42 @@ app.post(
 
       if (uid) {
         try {
-          await db
-            .collection("users")
-            .doc(uid)
-            .set(
-              {
-                cancelAtPeriodEnd: subscription.cancel_at_period_end === true,
-                subscriptionStatus: subscription.status,
-                currentPeriodEnd: subscription.current_period_end
-                  ? new Date(
-                      subscription.current_period_end * 1000
-                    ).toISOString()
-                  : null,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-              },
-              { merge: true }
+          // Seit API-Version 2025 am Abo-Posten, vorher am Abo selbst.
+          const periodEnd =
+            subscription.items?.data?.[0]?.current_period_end ??
+            subscription.current_period_end;
+          const update = {
+            cancelAtPeriodEnd: subscription.cancel_at_period_end === true,
+            subscriptionStatus: subscription.status,
+            currentPeriodEnd: periodEnd
+              ? new Date(periodEnd * 1000).toISOString()
+              : null,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          };
+
+          // Bezahlschranke: Scheitert die Zahlung, bleibt das Abo bei Stripe
+          // je nach Einstellung wochenlang past_due/unpaid — und isUnlimited
+          // stünde so lange weiter auf true. Nach einer Testphase heißt das:
+          // Unlimited gratis, solange Stripe noch Versuche macht.
+          // Deshalb Zugang sofort entziehen, wenn
+          //   - das Abo unpaid / incomplete_expired ist, oder
+          //   - es past_due ist und noch NIE eine bezahlte Rechnung > 0 €
+          //     hatte (= erste Zahlung nach der Testphase ist geplatzt).
+          // Zahlt der Kunde doch noch, stellt invoice.paid (subscription_cycle)
+          // den Zugang über updateFirestoreUser wieder her.
+          if (await sollZugangEntziehen(subscription)) {
+            Object.assign(update, {
+              credits: 0,
+              isUnlimited: false,
+              plan: "expired",
+              lastPaymentStatus: subscription.status,
+            });
+            console.log(
+              `⛔ Zahlung offen (${subscription.status}) — Zugang für ${uid} entzogen`
             );
+          }
+
+          await db.collection("users").doc(uid).set(update, { merge: true });
           console.log(
             `🔁 Abo-Status aktualisiert für ${uid}: cancel_at_period_end=${subscription.cancel_at_period_end}`
           );
@@ -365,11 +385,16 @@ app.post(
       const invoice = event.data.object;
 
       try {
-        if (!invoice.subscription) return res.json({ received: true });
+        // Seit API-Version 2025 steht die Abo-ID unter invoice.parent —
+        // invoice.subscription gibt es dort nicht mehr. Ohne den Fallback
+        // kehrte dieser Zweig immer sofort zurück.
+        const subId =
+          invoice.parent?.subscription_details?.subscription ||
+          invoice.subscription ||
+          null;
+        if (!subId) return res.json({ received: true });
 
-        const subscription = await stripe.subscriptions.retrieve(
-          invoice.subscription
-        );
+        const subscription = await stripe.subscriptions.retrieve(subId);
         const uid = subscription.metadata.uid;
 
         console.log(`⚠️ ZAHLUNG FEHLGESCHLAGEN für User: ${uid}`);
@@ -392,6 +417,25 @@ app.post(
     res.json({ received: true });
   }
 );
+
+// Siehe customer.subscription.updated: Wann eine offene Zahlung den Zugang
+// sofort kostet. Fragt nur Stripe, kein Firestore-Lesevorgang.
+async function sollZugangEntziehen(subscription) {
+  const status = subscription.status;
+  if (status === "unpaid" || status === "incomplete_expired") return true;
+  if (status !== "past_due") return false;
+  try {
+    const bezahlt = await stripe.invoices.list({
+      subscription: subscription.id,
+      status: "paid",
+      limit: 10,
+    });
+    return !bezahlt.data.some((inv) => inv.amount_paid > 0);
+  } catch (err) {
+    console.error("⚠️ Rechnungen nicht abrufbar, Zugang bleibt:", err);
+    return false;
+  }
+}
 
 // =============================================================================
 // HILFSFUNKTION: Firestore Update mit Idempotenz & Credit-Addition
