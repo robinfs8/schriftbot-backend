@@ -104,6 +104,28 @@ app.post(
           invoiceId: session.invoice || `checkout_${session.id}`,
           isRenewal: false,
         });
+        await db.collection("users").doc(uid).set(
+          { planPriceId: sessionWithItems.line_items.data[0].price.id },
+          { merge: true }
+        );
+
+        // Wechsel (z. B. Starter → Unlimited): altes Abo sofort beenden,
+        // anteilig abgerechnet — die ungenutzte Zeit wird Guthaben beim
+        // Kunden und mit den nächsten Rechnungen verrechnet. Erst NACH
+        // updateFirestoreUser, damit subscription.deleted das alte Abo als
+        // „nicht mehr aktuell“ erkennt und den Zugang nicht entzieht.
+        const altesAbo = session.metadata?.ersetzt_abo;
+        if (altesAbo && altesAbo !== session.subscription) {
+          try {
+            await stripe.subscriptions.cancel(altesAbo, {
+              prorate: true,
+              invoice_now: true,
+            });
+            console.log(`🔁 Altes Abo ${altesAbo} ersetzt durch ${session.subscription}`);
+          } catch (e) {
+            console.error(`❌ Altes Abo ${altesAbo} konnte nicht beendet werden:`, e);
+          }
+        }
 
         // Testphase verbuchen: erst hier, nicht schon beim Öffnen des
         // Checkouts — ein abgebrochener Checkout soll den Test nicht kosten.
@@ -246,6 +268,15 @@ app.post(
     if (event.type === "customer.subscription.deleted") {
       const subscription = event.data.object;
       const uid = subscription.metadata.uid;
+      // Ein ersetztes Abo (Wechsel Starter → Unlimited) betrifft das Konto
+      // nicht mehr: Das Konto hängt schon am neuen Abo.
+      if (uid) {
+        const aktuell = (await db.collection("users").doc(uid).get()).data()?.subscriptionId;
+        if (aktuell && aktuell !== subscription.id) {
+          console.log(`↪️ ${event.type} für ersetztes Abo ${subscription.id} ignoriert`);
+          return res.json({ received: true });
+        }
+      }
 
       console.log(`🚫 ABO GEKÜNDIGT für User: ${uid}`);
 
@@ -279,6 +310,15 @@ app.post(
     if (event.type === "customer.subscription.updated") {
       const subscription = event.data.object;
       const uid = subscription.metadata?.uid;
+      // Ein ersetztes Abo (Wechsel Starter → Unlimited) betrifft das Konto
+      // nicht mehr: Das Konto hängt schon am neuen Abo.
+      if (uid) {
+        const aktuell = (await db.collection("users").doc(uid).get()).data()?.subscriptionId;
+        if (aktuell && aktuell !== subscription.id) {
+          console.log(`↪️ ${event.type} für ersetztes Abo ${subscription.id} ignoriert`);
+          return res.json({ received: true });
+        }
+      }
 
       if (uid) {
         try {
@@ -440,7 +480,7 @@ app.use(express.json());
 // Firebase-UIDs sind dagegen zufällig genug, dass der feste Salt reicht; er
 // bleibt bewusst konstant, damit die Kontosperre nie ihre Gültigkeit verliert.
 // =============================================================================
-const FREE_DOWNLOADS = 10;
+const FREE_DOWNLOADS = 5;
 // Bewusst nicht 1: Geschwister, Klassenzimmer und WGs teilen sich einen
 // Anschluss. Lieber ein paar echte Konten durchlassen als Mitschüler aussperren.
 const GRANTS_PER_NETWORK_PER_DAY = 3;
@@ -800,6 +840,9 @@ async function zaehleAbRechnung(invoice) {
 // Testphase „eigene Handschrift 7 Tage kostenlos": läuft über den normalen
 // Unlimited-Preis, die Gratis-Tage setzt erst der Checkout.
 const TRIAL_DAYS = 7;
+// Wochentarif: 3 Tage (so steht es im Angebot und in der Bestellübersicht).
+const trialTageFuer = (priceId) =>
+  priceId && priceId === WOCHE_UNLIMITED_PRICE ? 3 : TRIAL_DAYS;
 const TRIAL_PRICE_IDS = [
   "price_1UCIXb49gql0qC52MBbmP1fx", // Unlimited Abo 3,99 (eigene Handschrift)
   ...(WOCHE_UNLIMITED_PRICE ? [WOCHE_UNLIMITED_PRICE] : []), // Unlimited Woche 2,99 (A/B-Test B)
@@ -894,11 +937,49 @@ app.post("/create-checkout-session", async (req, res) => {
     const isSubscription = subscriptionPriceIds.includes(priceId);
     const mode = isSubscription ? "subscription" : "payment";
 
+    // Wechsel statt Doppel-Abo: Hat das Konto schon ein laufendes Abo (z. B.
+    // Starter) und bestellt ein neues (z. B. Unlimited), beendet der Webhook
+    // das alte nach dem Kauf — anteilig, die ungenutzte Zeit wird als
+    // Guthaben mit den nächsten Rechnungen verrechnet. Dafür muss der Kauf
+    // beim selben Stripe-Kunden landen.
+    let kundeId = null;
+    let ersetztAbo = null;
+    try {
+      const nutzer = (await db.collection("users").doc(uid).get()).data() || {};
+      if (nutzer.stripeCustomerId) {
+        const kunde = await stripe.customers.retrieve(nutzer.stripeCustomerId);
+        if (kunde && !kunde.deleted) kundeId = kunde.id;
+      }
+      if (isSubscription && kundeId) {
+        const laufend = await stripe.subscriptions.list({
+          customer: kundeId,
+          status: "all",
+          limit: 20,
+        });
+        const alt = laufend.data.find(
+          (sub) =>
+            ["active", "trialing", "past_due"].includes(sub.status) &&
+            !sub.items.data.some((it) => it.price.id === priceId)
+        );
+        const gleich = laufend.data.find(
+          (sub) =>
+            ["active", "trialing", "past_due"].includes(sub.status) &&
+            sub.items.data.some((it) => it.price.id === priceId)
+        );
+        if (gleich) {
+          return res.status(409).json({ error: "already_subscribed" });
+        }
+        if (alt) ersetztAbo = alt.id;
+      }
+    } catch (e) {
+      console.error("⚠️ Bestehendes Abo konnte nicht geprüft werden:", e);
+    }
+
     // 3. Session Konfiguration
     const sessionOptions = {
       line_items: [{ price: priceId, quantity: 1 }],
       mode: mode,
-      customer_email: email,
+      ...(kundeId ? { customer: kundeId } : { customer_email: email }),
       client_reference_id: uid, // Wichtig für den Webhook (Identifikation)
       success_url: `https://schriftbot.com/success`,
       cancel_url: `https://schriftbot.com/`,
@@ -912,6 +993,7 @@ app.post("/create-checkout-session", async (req, res) => {
         einwilligung_version: String(consent?.version || "unversioniert"),
         ...(trial === true && { testphase: "ja" }),
         ...(ab && { ab_test: ab.test, ab_variante: ab.variante }),
+        ...(ersetztAbo && { ersetzt_abo: ersetztAbo }),
       },
     };
 
@@ -927,7 +1009,7 @@ app.post("/create-checkout-session", async (req, res) => {
       // Stripe fragt die Zahlungsart trotzdem ab und bucht erst nach Ablauf
       // der Testphase ab. Wer vorher kündigt, zahlt nichts.
       if (trial === true) {
-        sessionOptions.subscription_data.trial_period_days = TRIAL_DAYS;
+        sessionOptions.subscription_data.trial_period_days = trialTageFuer(priceId);
         // Ab 29.10.2026 bestellt: Kündigung in der Testphase beendet sie
         // sofort (so steht es in der Bestellübersicht und den AGB). Ältere
         // Testphasen ohne diese Marke laufen wie zugesagt bis zum Ende.
@@ -937,6 +1019,31 @@ app.post("/create-checkout-session", async (req, res) => {
       sessionOptions.payment_intent_data = {
         metadata: { uid }, // Wichtig für Einmalzahlungen
       };
+    }
+
+    // Pflichtangaben nach § 312j Abs. 2 BGB direkt über „Kostenpflichtig
+    // abonnieren“ (Laufzeit, Verlängerung, Kündigung). Preis und Testphase
+    // zeigt Stripe selbst darüber an. Die frühere Bestellübersicht auf
+    // schriftbot.com entfällt.
+    if (isSubscription) {
+      const woche = WOCHE_PRICE_IDS.includes(priceId);
+      const zeitraum = woche ? "Woche" : "Monat";
+      const teile = [
+        `Abo mit ${woche ? "wöchentlicher" : "monatlicher"} Abrechnung. Es verlängert sich automatisch um je eine${woche ? "" : "n"} ${zeitraum}, bis du kündigst.`,
+        `Jederzeit zum Ende der laufenden Abrechnungs${zeitraum.toLowerCase()} kündbar, ohne Angabe von Gründen, auch über schriftbot.com/kuendigen.`,
+      ];
+      if (trial === true) {
+        teile.unshift(
+          `Die ersten ${trialTageFuer(priceId)} Tage sind kostenlos. Kündigst du in der Testphase, endet sie sofort und es entstehen keine Kosten.`
+        );
+      }
+      if (ersetztAbo) {
+        teile.push(
+          "Dein bisheriges Schriftbot-Abo endet mit dieser Bestellung; die ungenutzte Zeit wird dir gutgeschrieben."
+        );
+      }
+      teile.push("Es gelten die AGB (schriftbot.com/agb). Widerrufsbelehrung: schriftbot.com/widerruf.");
+      sessionOptions.custom_text = { submit: { message: teile.join(" ").slice(0, 1200) } };
     }
 
     // 5. Stripe Session erstellen
