@@ -1027,22 +1027,20 @@ app.post("/create-checkout-session", async (req, res) => {
     // schriftbot.com entfällt.
     if (isSubscription) {
       const woche = WOCHE_PRICE_IDS.includes(priceId);
-      const zeitraum = woche ? "Woche" : "Monat";
-      const teile = [
-        `Abo mit ${woche ? "wöchentlicher" : "monatlicher"} Abrechnung. Es verlängert sich automatisch um je eine${woche ? "" : "n"} ${zeitraum}, bis du kündigst.`,
-        `Jederzeit zum Ende der laufenden Abrechnungs${zeitraum.toLowerCase()} kündbar, ohne Angabe von Gründen, auch über schriftbot.com/kuendigen.`,
-      ];
+      // Kurz halten: nur Testphase, Laufzeit/Verlängerung, Kündigung, AGB.
+      const teile = [];
       if (trial === true) {
-        teile.unshift(
-          `Die ersten ${trialTageFuer(priceId)} Tage sind kostenlos. Kündigst du in der Testphase, endet sie sofort und es entstehen keine Kosten.`
-        );
-      }
-      if (ersetztAbo) {
         teile.push(
-          "Dein bisheriges Schriftbot-Abo endet mit dieser Bestellung; die ungenutzte Zeit wird dir gutgeschrieben."
+          `${trialTageFuer(priceId)} Tage kostenlos, in der Testphase jederzeit ohne Kosten kündbar.`
         );
       }
-      teile.push("Es gelten die AGB (schriftbot.com/agb). Widerrufsbelehrung: schriftbot.com/widerruf.");
+      teile.push(
+        `${trial === true ? "Danach " : ""}${woche ? "Wochenabo" : "Monatsabo"}, verlängert sich automatisch, jederzeit zum Ende ${woche ? "der Woche" : "des Monats"} kündbar.`
+      );
+      if (ersetztAbo) {
+        teile.push("Dein bisheriges Abo endet dabei, ungenutzte Zeit wird gutgeschrieben.");
+      }
+      teile.push("Es gelten AGB und Widerrufsbelehrung (schriftbot.com/agb, /widerruf).");
       sessionOptions.custom_text = { submit: { message: teile.join(" ").slice(0, 1200) } };
     }
 
