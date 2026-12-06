@@ -1670,323 +1670,59 @@ app.get("/ratings-summary", async (req, res) => {
 });
 
 // =============================================================================
-// ADMIN-DASHBOARD (/admin auf der Seite)
+// ADMIN: TESTPHASE IN ZAHLEN (/admin auf der Seite)
 // -----------------------------------------------------------------------------
-// Alles auf einen Blick: Nutzer, Nutzung, Abos, Testphase, Widerrufe,
-// fehlgeschlagene Kündigungen und Bewertungen. Nur für den Admin — dieselbe
-// UID wie isAdmin() in firestore.rules. Die Antwort enthält E-Mail-Adressen
-// (Widerrufe, Kündigungen) und wird deshalb nie zwischengespeichert.
+// Nur drei Fragen: Wie oft wurde das Testangebot gezeigt, wie oft geklickt,
+// wie oft wurde danach bezahlt — getrennt nach dem alten Angebot (7 Tage,
+// Monatsabo) und dem neuen (3 Tage, Wochenabo, seit NEUES_ANGEBOT_AB).
 //
-// Testphase: trialGrants sagt, wer getestet hat; wie es ausging, steht bei
-// Stripe am Abo.
+// Firestore: genau EIN Lesevorgang (metrics/site_stats). Angezeigt/geklickt
+// zählt die Seite dort als Gesamt- und Tageszähler; „neu" ist die Summe der
+// Tage ab dem Umstieg, „alt" der Rest. Testphasen und Zahlungen kommen von
+// Stripe. Alles 15 Minuten im Speicher.
 // =============================================================================
 const ADMIN_UIDS = ["Z6VuBXz4RFfQUYBvqhKIZDND2T93"];
-// Firestore-Gratiskontingent: 50.000 Lesevorgänge pro Tag. Das Dashboard
-// liest ganze Sammlungen — deshalb lange Caches und Zählabfragen.
-const DASHBOARD_TTL_MS = 30 * 60 * 1000;
-const DASHBOARD_DAYS = 30;
-let dashboardCache = null; // { at, body }
+const NEUES_ANGEBOT_AB = "2026-12-06"; // UTC-Datum des Umstiegs auf 3 Tage
+const ADMIN_TTL_MS = 15 * 60 * 1000;
+let adminCache = null; // { at, body }
 
-async function trialOutcome(subscriptionId) {
-  if (!subscriptionId) return { status: "unbekannt", trialEnd: null };
-  const sub = await stripe.subscriptions.retrieve(subscriptionId);
-  const trialEnd = sub.trial_end
-    ? new Date(sub.trial_end * 1000).toISOString()
-    : null;
-
-  const customerId = typeof sub.customer === "string" ? sub.customer : null;
-
-  if (sub.status === "trialing") {
-    return {
-      status: sub.cancel_at_period_end ? "laeuft_gekuendigt" : "laeuft",
-      trialEnd,
-      customerId,
-    };
-  }
-  // Bezahlt hat, wer nach der Testphase eine Rechnung über 0 € beglichen
-  // hat — auch wenn er später gekündigt hat, war das eine Conversion.
-  const invoices = await stripe.invoices.list({
-    subscription: subscriptionId,
-    status: "paid",
-    limit: 5,
-  });
-  if (invoices.data.some((inv) => inv.amount_paid > 0)) {
-    return {
-      status: sub.status === "active" ? "bezahlt" : "bezahlt_beendet",
-      trialEnd,
-      customerId,
-    };
-  }
-  if (["past_due", "unpaid", "incomplete"].includes(sub.status)) {
-    return { status: "zahlung_offen", trialEnd, customerId };
-  }
-  return { status: "abgebrochen", trialEnd, customerId };
+function aufteilen(site, feld) {
+  const gesamt = site[feld] || 0;
+  const tage = site[`daily_${feld}`] || {};
+  const neu = Object.entries(tage)
+    .filter(([tag]) => tag >= NEUES_ANGEBOT_AB)
+    .reduce((s, [, n]) => s + (n || 0), 0);
+  return { alt: Math.max(0, gesamt - neu), neu };
 }
 
-// Letzte n Tage als YYYY-MM-DD (UTC), der älteste zuerst.
-function letzteTage(n) {
-  const tage = [];
-  for (let i = n - 1; i >= 0; i--) {
-    tage.push(new Date(Date.now() - i * 864e5).toISOString().slice(0, 10));
+// Testphasen eines Preises bei Stripe: gestartet, läuft noch, bezahlt.
+// Rechnungen werden nur für beendete Abos nachgeschlagen — ein aktives Abo
+// nach der Testphase hat seine erste Rechnung schon bezahlt.
+async function testphasenBeiStripe(priceId) {
+  const z = { gestartet: 0, laeuft: 0, bezahlt: 0 };
+  if (!priceId) return z;
+  const nachzusehen = [];
+  for await (const sub of stripe.subscriptions.list({
+    price: priceId,
+    status: "all",
+    limit: 100,
+  })) {
+    if (!sub.trial_start) continue;
+    z.gestartet++;
+    if (sub.status === "trialing") z.laeuft++;
+    else if (sub.status === "active") z.bezahlt++;
+    else nachzusehen.push(sub.id);
   }
-  return tage;
-}
-
-async function trialListe() {
-  const snap = await db
-    .collection("trialGrants")
-    .orderBy("startedAt", "desc")
-    .get();
-  const grants = snap.docs.map((d) => d.data());
-
-  // E-Mail je Testphase: trialGrants ist gehasht und kennt niemanden. Das
-  // users-Dokument trägt denselben trialStartedAt-Wert wie der Grant — so
-  // lässt sich zuordnen. Ist das Konto gelöscht, bleibt der Stripe-Kunde.
-  const nutzerSnap = await db
-    .collection("users")
-    .where("trialStartedAt", ">", "")
-    .select("email", "trialStartedAt")
-    .get();
-  const emailNachStart = new Map();
-  await Promise.all(
-    nutzerSnap.docs.map(async (d) => {
-      const email = d.data().email || (await emailZuUid(d.id));
-      emailNachStart.set(d.data().trialStartedAt, email || null);
-    })
-  );
-  const stripeEmail = async (customerId) => {
-    if (!customerId) return null;
-    try {
-      const kunde = await stripe.customers.retrieve(customerId);
-      return kunde.deleted ? null : kunde.email || null;
-    } catch (err) {
-      return null;
-    }
-  };
-
-  // In Zehnergruppen, damit Stripe nicht ins Rate-Limit läuft.
-  // Liefert Stripe kein Ende (Abo nicht abrufbar, keine ID), gilt das
-  // rechnerische: Start plus TRIAL_DAYS.
-  const rechnerischesEnde = (startedAt) =>
-    startedAt
-      ? new Date(new Date(startedAt).getTime() + TRIAL_DAYS * 864e5).toISOString()
-      : null;
-
-  const trials = [];
-  for (let i = 0; i < grants.length; i += 10) {
-    const chunk = grants.slice(i, i + 10);
-    trials.push(
-      ...(await Promise.all(
-        chunk.map(async (grant) => {
-          try {
-            const { customerId, ...ausgang } = await trialOutcome(
-              grant.subscriptionId
-            );
-            return {
-              startedAt: grant.startedAt,
-              email:
-                emailNachStart.get(grant.startedAt) ||
-                (await stripeEmail(customerId)),
-              ...ausgang,
-              trialEnd: ausgang.trialEnd || rechnerischesEnde(grant.startedAt),
-              ...(!grant.subscriptionId && { fehler: "Keine Abo-ID gespeichert" }),
-            };
-          } catch (err) {
-            console.error(
-              `Testphase nicht abrufbar (${grant.subscriptionId}):`,
-              err.code || err.type,
-              err.message
-            );
-            return {
-              startedAt: grant.startedAt,
-              email: emailNachStart.get(grant.startedAt) || null,
-              status: "unbekannt",
-              trialEnd: rechnerischesEnde(grant.startedAt),
-              fehler: err.code || err.type || err.message,
-            };
-          }
-        })
-      ))
+  for (let i = 0; i < nachzusehen.length; i += 10) {
+    const treffer = await Promise.all(
+      nachzusehen.slice(i, i + 10).map(async (id) => {
+        const inv = await stripe.invoices.list({ subscription: id, status: "paid", limit: 5 });
+        return inv.data.some((x) => x.amount_paid > 0);
+      })
     );
+    z.bezahlt += treffer.filter(Boolean).length;
   }
-  return trials;
-}
-
-// Neue Konten pro Tag: je Tag eine count()-Abfrage, statt Tausende
-// Dokumente zu laden.
-function neueNutzerProTag(tage) {
-  return Promise.all(
-    tage.map(async (tag) => {
-      const start = new Date(`${tag}T00:00:00Z`);
-      const ende = new Date(start.getTime() + 864e5);
-      const snap = await db
-        .collection("users")
-        .where("createdAt", ">=", start)
-        .where("createdAt", "<", ende)
-        .count()
-        .get();
-      return { tag, wert: snap.data().count };
-    })
-  );
-}
-
-// Die 50 neuesten Einträge einer Eingangs-Sammlung, nur die genannten Felder.
-async function eingangsListe(name, felder) {
-  const snap = await db
-    .collection(name)
-    .orderBy("receivedAt", "desc")
-    .limit(50)
-    .get();
-  return snap.docs.map((d) => {
-    const daten = d.data();
-    const eintrag = { id: d.id };
-    for (const feld of felder) eintrag[feld] = daten[feld] ?? null;
-    return eintrag;
-  });
-}
-
-// Gratis-Downloads und Mehrfachkonten: die Konten der letzten 30 Tage,
-// nur die nötigen Felder. Namen und E-Mails verlassen den Server nicht im
-// Klartext — gezeigt werden Zählungen und gekürzte Initialen.
-// Die Kohorte wird Konto für Konto gelesen (für Namens- und E-Mail-Gruppen).
-// Bei vielen Anmeldungen sind das Tausende Lesevorgänge — darum nur 3 Tage
-// und höchstens alle 6 Stunden neu, auch beim Neu-laden-Knopf nicht öfter.
-const GRATIS_TAGE = 3;
-const GRATIS_TTL_MS = 6 * 60 * 60 * 1000;
-let gratisCache = null; // { at, wert }
-const ohnePlan = (u) => !u.isUnlimited && (!u.plan || u.plan === "expired");
-
-function emailBasis(email) {
-  if (!email || !email.includes("@")) return null;
-  let [lokal, domain] = email.toLowerCase().split("@");
-  lokal = lokal.split("+")[0];
-  if (domain === "gmail.com" || domain === "googlemail.com") {
-    lokal = lokal.replace(/\./g, "");
-    domain = "gmail.com";
-  }
-  lokal = lokal.replace(/\d+$/, ""); // max123, max124 → max
-  return lokal.length >= 3 ? `${lokal}@${domain}` : null;
-}
-
-const initialen = (name) =>
-  name
-    .split(/\s+/)
-    .map((teil) => `${teil[0].toUpperCase()}.`)
-    .join(" ");
-
-function gruppenAuswerten(konten, schluessel) {
-  const gruppen = new Map();
-  for (const k of konten) {
-    const key = schluessel(k);
-    if (!key) continue;
-    if (!gruppen.has(key)) gruppen.set(key, []);
-    gruppen.get(key).push(k);
-  }
-  const mehrfach = [...gruppen.entries()].filter(([, g]) => g.length > 1);
-  const konto = mehrfach.reduce((n, [, g]) => n + g.length, 0);
-  return {
-    gruppen: mehrfach.length,
-    konten: konto,
-    // Gratis-Gutschriften, die über das erste Konto einer Gruppe hinausgehen
-    zusaetzlicheGratis: mehrfach.reduce(
-      (n, [, g]) => n + Math.max(0, g.filter((k) => k.freeDownloadsGranted > 0).length - 1),
-      0
-    ),
-    groessen: mehrfach.reduce((m, [, g]) => {
-      const b = g.length >= 10 ? "10+" : g.length >= 5 ? "5–9" : String(g.length);
-      m[b] = (m[b] || 0) + 1;
-      return m;
-    }, {}),
-    top: mehrfach
-      .sort((a, b) => b[1].length - a[1].length)
-      .slice(0, 10)
-      .map(([key, g]) => ({
-        kennung: key.includes("@") ? `${key.slice(0, 2)}…@${key.split("@")[1]}` : initialen(key),
-        konten: g.length,
-        gratis: g.filter((k) => k.freeDownloadsGranted > 0).length,
-        bezahlt: g.filter((k) => !ohnePlan(k)).length,
-      })),
-  };
-}
-
-async function gratisAnalyse() {
-  if (gratisCache && Date.now() - gratisCache.at < GRATIS_TTL_MS) {
-    return gratisCache.wert;
-  }
-  const wert = await gratisAnalyseLesen();
-  gratisCache = { at: Date.now(), wert };
-  return wert;
-}
-
-async function gratisAnalyseLesen() {
-  const seit = new Date(Date.now() - GRATIS_TAGE * 864e5);
-  const netze = db.collection("downloadGrantNetworks");
-  const [kohorteSnap, gratisGesamt, gedrosseltGesamt, netzeGesamt, netzeAmLimit] = await Promise.all([
-    db
-      .collection("users")
-      .where("createdAt", ">=", seit)
-      .select("email", "name", "credits", "freeDownloadsGranted", "freeDownloadsPending", "plan", "isUnlimited", "trialStartedAt")
-      .get(),
-    db.collection("users").where("freeDownloadsGranted", ">", 0).count().get(),
-    db.collection("users").where("freeDownloadsPending", "==", true).count().get(),
-    netze.count().get(),
-    netze.where("count", ">=", GRANTS_PER_NETWORK_PER_DAY).count().get(),
-  ]);
-
-  const konten = kohorteSnap.docs.map((d) => d.data());
-  const gratis = konten.filter((k) => k.freeDownloadsGranted > 0);
-  const gratisOhneAbo = gratis.filter(ohnePlan);
-
-  return {
-    tage: GRATIS_TAGE,
-    gesamt: {
-      gratisErhalten: gratisGesamt.data().count,
-      gedrosselt: gedrosseltGesamt.data().count,
-    },
-    kohorte: {
-      neu: konten.length,
-      gratisErhalten: gratis.length,
-      gedrosselt: konten.filter((k) => k.freeDownloadsPending === true).length,
-      alleVerbraucht: gratisOhneAbo.filter((k) => (k.credits || 0) === 0).length,
-      teilweise: gratisOhneAbo.filter((k) => (k.credits || 0) > 0 && (k.credits || 0) < k.freeDownloadsGranted).length,
-      ungenutzt: gratisOhneAbo.filter((k) => (k.credits || 0) >= k.freeDownloadsGranted).length,
-      testphase: konten.filter((k) => k.trialStartedAt).length,
-      bezahlt: konten.filter((k) => !ohnePlan(k)).length,
-    },
-    gleicherName: gruppenAuswerten(konten, (k) => {
-      const n = (k.name || "").trim().toLowerCase().replace(/\s+/g, " ");
-      return n.split(" ").length >= 2 ? n : null;
-    }),
-    aehnlicheEmail: gruppenAuswerten(konten, (k) => emailBasis(k.email)),
-    netze: {
-      anzahl: netzeGesamt.data().count,
-      amLimit: netzeAmLimit.data().count,
-      limit: GRANTS_PER_NETWORK_PER_DAY,
-    },
-  };
-}
-
-function abAuswertung(site, abDoc) {
-  const test = "woche1";
-  const zaehler = abDoc?.[test] || {};
-  return {
-    test,
-    varianten: ["A", "B"].map((v) => {
-      const z = zaehler[v] || {};
-      const gesehen = site[`ab_${test}_${v}_gesehen`] || 0;
-      return {
-        variante: v,
-        gesehen,
-        checkout: site[`ab_${test}_${v}_checkout`] || 0,
-        abgeschlossen: z.abgeschlossen || 0,
-        testphasen: (z.testphasen_monat || 0) + (z.testphasen_woche || 0),
-        kaeufe: (z.kaeufe_monat || 0) + (z.kaeufe_woche || 0),
-        zahlungen: z.zahlungen || 0,
-        umsatzCent: z.umsatzCent || 0,
-        centProGesehen: gesehen > 0 ? Math.round((z.umsatzCent || 0) / gesehen) : 0,
-      };
-    }),
-  };
+  return z;
 }
 
 app.get("/admin/dashboard", async (req, res) => {
@@ -1994,152 +1730,35 @@ app.get("/admin/dashboard", async (req, res) => {
   if (!uid || !ADMIN_UIDS.includes(uid)) {
     return res.status(403).json({ error: "Kein Zugriff" });
   }
-
   try {
-    const stale =
-      !dashboardCache ||
-      Date.now() - dashboardCache.at > DASHBOARD_TTL_MS ||
-      req.query.frisch === "1";
-
-    if (stale) {
-      const tage = letzteTage(DASHBOARD_DAYS);
-      const users = db.collection("users");
-      const [
-        siteSnap,
-        downloadSnap,
-        nutzerGesamt,
-        neuProTag,
-        zahlendeSnap,
-        bewertungSnap,
-        feedbackSnap,
-        trials,
-        widerrufe,
-        kuendigungen,
-        abSnap,
-        gratis,
-      ] = await Promise.all([
+    if (!adminCache || Date.now() - adminCache.at > ADMIN_TTL_MS) {
+      const [siteSnap, alt, neu] = await Promise.all([
         db.collection("metrics").doc("site_stats").get(),
-        db.collection("metrics").doc("download_stats").get(),
-        users.count().get(),
-        neueNutzerProTag(tage),
-        users
-          .where("plan", "not-in", ["", "expired"])
-          .select("plan", "lastPaymentStatus", "cancelAtPeriodEnd")
-          .get(),
-        db
-          .collection("feedback")
-          .aggregate({
-            count: admin.firestore.AggregateField.count(),
-            average: admin.firestore.AggregateField.average("rating"),
-          })
-          .get(),
-        db.collection("feedback").orderBy("timestamp", "desc").limit(200).get(),
-        trialListe(),
-        eingangsListe("withdrawals", [
-          "email",
-          "name",
-          "orderInfo",
-          "message",
-          "status",
-          "receivedAt",
-          "testphaseBeendet",
-          "testphaseFehler",
-          "bestaetigung",
-        ]),
-        eingangsListe("cancellations", [
-          "email",
-          "name",
-          "grund",
-          "note",
-          "status",
-          "receivedAt",
-          "fehler",
-          "stripeStatus",
-          "bestaetigung",
-        ]),
-        db.collection("metrics").doc("ab_tests").get(),
-        gratisAnalyse().catch((err) => {
-          console.error("Gratis-Analyse fehlgeschlagen:", err);
-          return null;
-        }),
+        testphasenBeiStripe(TRIAL_PRICE_IDS[0]),
+        testphasenBeiStripe(WOCHE_UNLIMITED_PRICE),
       ]);
-
       const site = siteSnap.data() || {};
-      const downloads = downloadSnap.data() || {};
-
-      const proTarif = {};
-      let zahlungOffen = 0;
-      let gekuendigt = 0;
-      zahlendeSnap.docs.forEach((d) => {
-        const x = d.data();
-        const tarif = (x.plan || "").trim() || "ohne Namen";
-        proTarif[tarif] = (proTarif[tarif] || 0) + 1;
-        if (x.lastPaymentStatus === "past_due") zahlungOffen += 1;
-        if (x.cancelAtPeriodEnd === true) gekuendigt += 1;
-      });
-
-      const neuesteBewertungen = feedbackSnap.docs
-        .map((d) => d.data())
-        .filter((f) => (f.text || "").trim())
-        .slice(0, 20)
-        .map((f) => ({
-          rating: f.rating,
-          text: f.text.trim().slice(0, 500),
-          email: f.userEmail || null,
-          at: f.timestamp?.toDate?.().toISOString() ?? null,
-        }));
-
-      const { count, average } = bewertungSnap.data();
-
-      dashboardCache = {
+      const gezeigt = aufteilen(site, "trial_offer_shown");
+      const geklickt = aufteilen(site, "trial_offer_clicked");
+      adminCache = {
         at: Date.now(),
         body: {
-          generatedAt: new Date().toISOString(),
-          nutzer: {
-            gesamt: nutzerGesamt.data().count,
-            neuProTag,
-          },
-          abos: {
-            gesamt: zahlendeSnap.size,
-            proTarif,
-            zahlungOffen,
-            gekuendigt,
-          },
-          nutzung: {
-            pdfGesamt: downloads.pdf_downloads || 0,
-            bildGesamt: downloads.image_downloads || 0,
-            downloadsProTag: tage.map((tag) => ({
-              tag,
-              pdf: downloads.daily_pdf_downloads?.[tag] || 0,
-              bild: downloads.daily_image_downloads?.[tag] || 0,
-            })),
-          },
-          bewertungen: {
-            anzahl: count,
-            schnitt: Math.round((average || 0) * 100) / 100,
-            neueste: neuesteBewertungen,
-          },
-          testphase: {
-            angezeigt: site.trial_offer_shown || 0,
-            geklickt: site.trial_offer_clicked || 0,
-            liste: trials,
-          },
-          widerrufe,
-          kuendigungen,
-          abTest: abAuswertung(site, abSnap.data()),
-          gratis,
+          stand: new Date().toISOString(),
+          neuAb: NEUES_ANGEBOT_AB,
+          angebote: [
+            { name: "3 Tage gratis (Wochenabo)", gezeigt: gezeigt.neu, geklickt: geklickt.neu, ...neu },
+            { name: "7 Tage gratis (Monatsabo)", gezeigt: gezeigt.alt, geklickt: geklickt.alt, ...alt },
+          ],
         },
       };
     }
-
-    res.set("Cache-Control", "private, no-store");
-    res.json(dashboardCache.body);
+    res.set("Cache-Control", "no-store");
+    res.json(adminCache.body);
   } catch (err) {
-    console.error("Dashboard fehlgeschlagen:", err);
-    res.status(500).json({ error: "Dashboard nicht verfügbar" });
+    console.error("Admin-Zahlen fehlgeschlagen:", err);
+    res.status(500).json({ error: "Zahlen nicht verfügbar" });
   }
 });
-
 // =============================================================================
 // HEALTH CHECK
 // =============================================================================
