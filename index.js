@@ -31,7 +31,7 @@ app.use(cors());
 // VORÜBERGEHEND: Wartung (Firestore-Tageskontingent aufgebraucht). Keine
 // neuen Käufe, keine Downloads. Der Stripe-Webhook bleibt offen — Stripe
 // wiederholt fehlgeschlagene Zustellungen bis zu 3 Tage lang.
-const WARTUNG = true;
+const WARTUNG = false;
 app.use((req, res, next) => {
   if (!WARTUNG || req.method === "GET" || req.path.startsWith("/webhook")) return next();
   return res.status(503).json({ error: "Wartungsarbeiten — bitte später erneut versuchen." });
