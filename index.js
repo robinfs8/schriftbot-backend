@@ -517,79 +517,16 @@ app.use(express.json());
 // steht serverseitig am Konto — wohl aber die Google-Anmeldung. Mit dem
 // nächsten Google-Konto lief dieselbe Gutschrift erneut, beliebig oft.
 //
-// Deshalb entscheidet ab hier ausschließlich der Server, und zwar gegen zwei
-// Sperren, die ein neuer Browser nicht abschütteln kann:
+// Deshalb entscheidet ab hier ausschließlich der Server: downloadGrants/
+// {hash(uid)} — pro Konto genau eine Gutschrift, für immer. Der Eintrag
+// überlebt auch das Löschen des Kontos, sonst wäre "Konto löschen → neu
+// anmelden" der nächste Trick. Gehasht abgelegt (Art. 5 Abs. 1 lit. c DSGVO).
 //
-//   1. downloadGrants/{hash(uid)} — pro Konto genau eine Gutschrift, für
-//      immer. Der Eintrag überlebt auch das Löschen des Kontos, sonst wäre
-//      "Konto löschen → neu anmelden" der nächste Trick.
-//   2. downloadGrantNetworks/{hash(ip)} — pro Internetanschluss nur eine
-//      begrenzte Zahl frischer Konten pro Tag. Das ist die Sperre, die gegen
-//      wechselnde Google-Konten wirkt, denn die IP wechselt beim
-//      Browserwechsel nicht.
-//
-// Beides wird gehasht abgelegt (Art. 5 Abs. 1 lit. c DSGVO, Datenminimierung):
-// Für die Zweckerfüllung reicht ein Wiedererkennungswert, die Klartext-IP
-// wird nicht gespeichert. Bei der IP kommt ein geheimer Pepper dazu — der
-// IPv4-Raum ist klein genug, dass ein blanker SHA-256 zurückrechenbar wäre.
-// Firebase-UIDs sind dagegen zufällig genug, dass der feste Salt reicht; er
-// bleibt bewusst konstant, damit die Kontosperre nie ihre Gültigkeit verliert.
+// Eine Grenze pro Internetanschluss (IP) gab es bis 06.12.2026. Sie ist
+// bewusst entfernt: Schulen, Klassenzimmer und WGs teilen sich eine IP —
+// dort hätte das 4. neue Konto am Tag keine Gratis-Downloads bekommen.
 // =============================================================================
 const FREE_DOWNLOADS = 5;
-// Bewusst nicht 1: Geschwister, Klassenzimmer und WGs teilen sich einen
-// Anschluss. Lieber ein paar echte Konten durchlassen als Mitschüler aussperren.
-const GRANTS_PER_NETWORK_PER_DAY = 3;
-const GRANT_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-const IP_PEPPER = process.env.GRANT_PEPPER || "";
-if (!IP_PEPPER) {
-  console.warn(
-    "⚠️ GRANT_PEPPER ist nicht gesetzt — IP-Hashes der Gratis-Download-Bremse sind dann rückrechenbar. Bitte als Umgebungsvariable setzen."
-  );
-}
-
-// Ein Anschluss, ein Schlüssel — unabhängig davon, welche Adresse aus dem
-// Bereich gerade dran ist. Bei IPv6 ist das entscheidend: Ein Anschluss
-// bekommt ein ganzes /64 und würfelt die hinteren Blöcke pro Verbindung neu
-// (Privacy Extensions, RFC 4941). Ohne Kürzung auf das Präfix wäre die
-// Bremse auf Mobilfunk und in modernen Heimnetzen wirkungslos — dort reicht
-// ein Reconnect für eine "neue" Adresse.
-function normalizeAddress(raw) {
-  if (!raw) return "unknown";
-  const ip = raw.split("%")[0].trim(); // Zone-Index (fe80::1%eth0) abschneiden
-
-  // IPv4-mapped IPv6 (::ffff:1.2.3.4) als IPv4 behandeln
-  const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (mapped) return mapped[1];
-
-  if (!ip.includes(":")) return ip; // IPv4 bleibt vollständig
-
-  // IPv6 auf das /64-Präfix bringen. Erst die "::"-Kurzform ausschreiben,
-  // sonst landen 2001:db8::1 und 2001:db8::2 in verschiedenen Töpfen.
-  const [head, tail = ""] = ip.split("::");
-  const headGroups = head ? head.split(":") : [];
-  const tailGroups = tail ? tail.split(":") : [];
-  const missing = Math.max(0, 8 - headGroups.length - tailGroups.length);
-  const groups = [
-    ...headGroups,
-    ...Array(missing).fill("0"),
-    ...tailGroups,
-  ];
-
-  return groups
-    .slice(0, 4)
-    .map((group) => (parseInt(group || "0", 16) || 0).toString(16))
-    .join(":");
-}
-
-function networkKey(req) {
-  // trust proxy ist gesetzt, req.ip ist damit die echte Client-Adresse.
-  const network = normalizeAddress(req.ip || req.socket?.remoteAddress);
-  return crypto
-    .createHash("sha256")
-    .update(`${IP_PEPPER}:net:${network}`)
-    .digest("hex");
-}
 
 function accountKey(uid) {
   return crypto.createHash("sha256").update(`schriftbot:uid:${uid}`).digest("hex");
@@ -601,15 +538,10 @@ app.post("/claim-free-downloads", async (req, res) => {
 
   const userRef = db.collection("users").doc(uid);
   const accountRef = db.collection("downloadGrants").doc(accountKey(uid));
-  const networkRef = db.collection("downloadGrantNetworks").doc(networkKey(req));
 
   try {
     const result = await db.runTransaction(async (tx) => {
-      const [userSnap, accountSnap, networkSnap] = await tx.getAll(
-        userRef,
-        accountRef,
-        networkRef
-      );
+      const [userSnap, accountSnap] = await tx.getAll(userRef, accountRef);
 
       const userData = userSnap.exists ? userSnap.data() : null;
       const credits = userData?.credits || 0;
@@ -621,37 +553,14 @@ app.post("/claim-free-downloads", async (req, res) => {
 
       // 2. Nur ein frisch angelegtes Konto fragt überhaupt. Das Flag setzt der
       //    Client beim Anlegen; es allein schaltet nichts frei — ohne Sperre 1
-      //    und 2 wäre es sonst wieder selbst ausstellbar.
+      //    wäre es sonst wieder selbst ausstellbar.
       if (!userData || userData.freeDownloadsPending !== true) {
         return { granted: 0, credits, reason: "not-eligible" };
-      }
-
-      // 3. Wie viele neue Konten kamen in den letzten 24 h von hier?
-      const now = Date.now();
-      const window = networkSnap.exists ? networkSnap.data() : null;
-      const windowIsOpen = window && now - (window.windowStart || 0) < GRANT_WINDOW_MS;
-      const windowStart = windowIsOpen ? window.windowStart : now;
-      const used = windowIsOpen ? window.count || 0 : 0;
-
-      if (used >= GRANTS_PER_NETWORK_PER_DAY) {
-        // freeDownloadsPending bleibt stehen: Wer wirklich neu ist und nur
-        // Pech mit dem Anschluss hatte, bekommt die Gutschrift später.
-        return { granted: 0, credits, reason: "throttled" };
       }
 
       tx.set(accountRef, {
         grantedAt: admin.firestore.FieldValue.serverTimestamp(),
         amount: FREE_DOWNLOADS,
-      });
-      tx.set(networkRef, {
-        windowStart,
-        count: used + 1,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        // Löschfrist laut Datenschutzerklärung (Ziffer 6): 30 Tage. Greift
-        // erst mit einer TTL-Richtlinie auf downloadGrantNetworks.expireAt.
-        expireAt: admin.firestore.Timestamp.fromMillis(
-          now + 30 * 24 * 60 * 60 * 1000
-        ),
       });
       tx.set(
         userRef,
