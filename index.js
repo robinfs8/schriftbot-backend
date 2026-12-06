@@ -1195,6 +1195,7 @@ async function sendeVertragsbestaetigung(session, sessionWithItems, uid) {
       intervall: posten.price.recurring?.interval || "month",
       vertragsschluss: session.created * 1000,
       testphaseBis,
+      vertragsnummer: session.subscription || session.id,
     }),
   });
   await ref.set({ email: an || null, bestaetigung: mail }, { merge: true });
@@ -1422,7 +1423,38 @@ app.post("/cancel-subscription", async (req, res) => {
 // sicher in der Frist, und erstattet werden muss nichts. Sie endet sofort
 // samt Zugang — sonst würde Stripe nach Ablauf trotzdem abbuchen.
 // =============================================================================
-async function beendeTestphasenNachWiderruf({ uid, email }) {
+/* Widerruf automatisch umsetzen — kein Handgriff nötig:
+   - Testphase: endet sofort, es wird nichts abgebucht.
+   - Bezahltes Abo, Vertragsschluss höchstens 14 Tage her: endet sofort,
+     alle Zahlungen seit Vertragsschluss gehen über Stripe zurück (§ 357
+     BGB). Wertersatz entfällt, weil kein ausdrücklicher Wunsch nach
+     sofortigem Beginn samt Kenntnisnahme vorliegt (§ 357a BGB).
+   - Älter als 14 Tage: Die Frist ist vorbei — der Widerruf wird als
+     Kündigung zum Ende des laufenden Zeitraums behandelt.
+   Vertragsschluss = Beginn des Abos bei Stripe (start_date). */
+const WIDERRUFSFRIST_MS = 14 * 24 * 60 * 60 * 1000;
+
+async function erstatteZahlungenSeit(customerId, seitSek) {
+  let erstattetCent = 0;
+  const charges = await stripe.charges.list({
+    customer: customerId,
+    created: { gte: seitSek - 60 },
+    limit: 100,
+  });
+  for (const c of charges.data) {
+    if (c.status !== "succeeded" || !c.paid) continue;
+    const offen = c.amount - (c.amount_refunded || 0);
+    if (offen <= 0) continue;
+    await stripe.refunds.create(
+      { charge: c.id, amount: offen, reason: "requested_by_customer", metadata: { grund: "widerruf" } },
+      { idempotencyKey: `widerruf-${c.id}-${offen}` }
+    );
+    erstattetCent += offen;
+  }
+  return erstattetCent;
+}
+
+async function setzeWiderrufUm({ uid, email }) {
   const customerIds = [];
   if (uid) {
     const userDoc = await db.collection("users").doc(uid).get();
@@ -1434,19 +1466,51 @@ async function beendeTestphasenNachWiderruf({ uid, email }) {
     customerIds.push(...customers.data.map((c) => c.id));
   }
 
-  let beendet = 0;
+  const ergebnis = {
+    testphaseBeendet: false,
+    sofortBeendet: false,
+    erstattetCent: 0,
+    verspaetetEnde: null,
+    abosGefunden: 0,
+  };
+  const jetzt = Date.now();
+
   for (const customerId of customerIds) {
     for (const sub of await findActiveSubscriptions(customerId)) {
-      if (sub.status !== "trialing") continue;
-      await beendeTestphaseSofort(sub, {
+      ergebnis.abosGefunden += 1;
+      const meta = {
         ...sub.metadata,
         canceled_via: "widerruf",
         canceled_at: new Date().toISOString(),
+      };
+
+      if (sub.status === "trialing") {
+        await beendeTestphaseSofort(sub, meta);
+        ergebnis.testphaseBeendet = true;
+        continue;
+      }
+
+      const vertragsschlussMs = sub.start_date * 1000;
+      if (jetzt - vertragsschlussMs <= WIDERRUFSFRIST_MS) {
+        await beendeTestphaseSofort(sub, meta); // beendet Abo + Zugang sofort
+        ergebnis.sofortBeendet = true;
+        ergebnis.erstattetCent += await erstatteZahlungenSeit(
+          customerId,
+          sub.start_date
+        );
+        continue;
+      }
+
+      // Frist abgelaufen: als Kündigung zum Laufzeitende behandeln.
+      const updated = await stripe.subscriptions.update(sub.id, {
+        cancel_at_period_end: true,
+        metadata: { ...meta, widerruf_verspaetet: "ja" },
       });
-      beendet += 1;
+      const ende = updated.items?.data?.[0]?.current_period_end;
+      if (ende) ergebnis.verspaetetEnde = new Date(ende * 1000).toISOString();
     }
   }
-  return beendet > 0;
+  return ergebnis;
 }
 
 app.post("/withdraw-contract", async (req, res) => {
@@ -1475,17 +1539,26 @@ app.post("/withdraw-contract", async (req, res) => {
     console.log(`📩 Widerruf eingegangen (${ref.id}) von ${email || uid}`);
 
     // Schlägt das fehl, ist der Widerruf trotzdem eingegangen — der Vermerk
-    // zeigt, dass die Testphase noch von Hand beendet werden muss.
-    let testphaseBeendet = false;
+    // im Dashboard zeigt, dass noch etwas offen ist.
+    let ergebnis = null;
+    let umsetzungFehler = null;
     try {
-      testphaseBeendet = await beendeTestphasenNachWiderruf({ uid, email });
-      if (testphaseBeendet) await ref.update({ testphaseBeendet: true });
+      ergebnis = await setzeWiderrufUm({ uid, email });
+      await ref.update({
+        status: ergebnis.abosGefunden ? "umgesetzt" : "kein_abo",
+        testphaseBeendet: ergebnis.testphaseBeendet,
+        sofortBeendet: ergebnis.sofortBeendet,
+        erstattetCent: ergebnis.erstattetCent,
+        verspaetetEnde: ergebnis.verspaetetEnde,
+      });
     } catch (e) {
-      console.error("❌ Testphase nach Widerruf nicht beendet:", e);
+      console.error("❌ Widerruf nicht automatisch umgesetzt:", e);
+      umsetzungFehler = fehlerText(e);
       await ref
-        .update({ testphaseFehler: fehlerText(e) })
+        .update({ status: "fehler", umsetzungFehler })
         .catch(() => {});
     }
+    const testphaseBeendet = Boolean(ergebnis?.testphaseBeendet);
 
     // Eingangsbestätigung auf dauerhaftem Datenträger (§ 356a Abs. 4 BGB):
     // Inhalt der Erklärung, Datum und Uhrzeit des Eingangs.
@@ -1500,6 +1573,10 @@ app.post("/withdraw-contract", async (req, res) => {
         nachricht: message,
         eingang: receivedAt,
         testphaseBeendet,
+        sofortBeendet: Boolean(ergebnis?.sofortBeendet),
+        erstattetCent: ergebnis?.erstattetCent || 0,
+        verspaetetEnde: ergebnis?.verspaetetEnde || null,
+        offen: Boolean(umsetzungFehler) || (ergebnis && !ergebnis.abosGefunden),
       }),
     });
     await ref.update({ bestaetigung: mail }).catch(() => {});
@@ -1509,6 +1586,9 @@ app.post("/withdraw-contract", async (req, res) => {
       reference: ref.id,
       receivedAt,
       testphaseBeendet,
+      sofortBeendet: Boolean(ergebnis?.sofortBeendet),
+      erstattetCent: ergebnis?.erstattetCent || 0,
+      verspaetetEnde: ergebnis?.verspaetetEnde || null,
     });
   } catch (err) {
     console.error("❌ Fehler bei /withdraw-contract:", err);

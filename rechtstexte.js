@@ -37,7 +37,7 @@ const AGB_TEXT = `§ 1 Geltungsbereich
 
 (2) Editor und Vorschau können ohne Abonnement unentgeltlich genutzt werden. Für das Herunterladen von Dateien ist ein Kundenkonto erforderlich. Der Anbieter kann angemeldeten Kunden ohne Abonnement eine begrenzte Zahl unentgeltlicher Downloads gewähren, etwa als Startguthaben. Ein Anspruch auf unentgeltliche Leistungen besteht nicht.
 
-(3) Kostenpflichtige Leistungen werden als Abonnement mit wöchentlicher oder monatlicher Abrechnung in verschiedenen Tarifen angeboten. Der Abrechnungszeitraum und der Leistungsumfang des jeweiligen Tarifs ergeben sich aus der Tarifbeschreibung auf der Website und der Bestellübersicht zum Zeitpunkt der Bestellung.
+(3) Kostenpflichtige Leistungen werden als Abonnement mit wöchentlicher oder monatlicher Abrechnung in verschiedenen Tarifen angeboten. Der Abrechnungszeitraum und der Leistungsumfang des jeweiligen Tarifs ergeben sich aus der Tarifbeschreibung auf der Website und der Bezahlseite zum Zeitpunkt der Bestellung.
 
 (4) Ein Download berechtigt zum einmaligen Erzeugen und Herunterladen einer Datei. Das Kontingent eines Tarifs gilt jeweils für einen Abrechnungszeitraum; nicht genutzte Downloads werden nicht in den folgenden Abrechnungszeitraum übertragen. Downloads sind an das Kundenkonto gebunden, nicht übertragbar und nicht in Geld auszahlbar.
 
@@ -51,9 +51,9 @@ const AGB_TEXT = `§ 1 Geltungsbereich
 
 (1) Die Darstellung der Tarife auf der Website stellt kein rechtlich bindendes Angebot dar, sondern eine Aufforderung zur Abgabe einer Bestellung.
 
-(2) Der Kunde wählt einen Tarif und meldet sich mit seinem Google-Konto an. In der Bestellübersicht werden ihm Tarif, Preis, Laufzeit und Kündigungsbedingungen angezeigt. Über die Schaltfläche „Weiter zur Zahlung“ gelangt er auf die Bezahlseite des Zahlungsdienstleisters Stripe und gibt dort seine Zahlungsdaten ein. Durch Anklicken der Schaltfläche „Kostenpflichtig abonnieren“ gibt der Kunde ein verbindliches Angebot zum Abschluss des Abonnements ab.
+(2) Der Kunde wählt einen Tarif und meldet sich mit seinem Google-Konto an. Er wird anschließend auf die Bezahlseite des Zahlungsdienstleisters Stripe weitergeleitet. Dort werden ihm Tarif, Preis, Laufzeit, gegebenenfalls die Testphase sowie die Kündigungsbedingungen angezeigt, und er gibt seine Zahlungsdaten ein. Durch Anklicken der Schaltfläche „Kostenpflichtig abonnieren“ gibt der Kunde ein verbindliches Angebot zum Abschluss des Abonnements ab.
 
-(3) Bis zum Anklicken dieser Schaltfläche kann der Kunde seine Eingaben jederzeit berichtigen: Die Bestellübersicht lässt sich schließen und der Tarif neu wählen; auf der Bezahlseite können alle Eingaben geändert werden, und über den Zurück-Link gelangt der Kunde ohne Bestellung zurück zu Schriftbot.
+(3) Bis zum Anklicken dieser Schaltfläche kann der Kunde seine Eingaben jederzeit berichtigen: Auf der Bezahlseite können alle Eingaben geändert werden; über den Zurück-Link gelangt der Kunde ohne Bestellung zurück zu Schriftbot und kann dort einen anderen Tarif wählen.
 
 (4) Der Vertrag kommt zustande, indem der Anbieter das Angebot durch Freischaltung des gewählten Tarifs im Kundenkonto annimmt. Der Anbieter bestätigt den Vertragsschluss per E-Mail.
 
@@ -63,11 +63,11 @@ const AGB_TEXT = `§ 1 Geltungsbereich
 
 § 4 Kostenlose Testphase
 
-(1) Für einzelne Tarife kann der Anbieter eine kostenlose Testphase anbieten. Dauer und Leistungsumfang ergeben sich aus der Bestellübersicht. Für die Testphase ist die Angabe einer Zahlungsart erforderlich; eine Belastung erfolgt erst nach ihrem Ende. Jedes Kundenkonto kann die Testphase nur einmal nutzen.
+(1) Für einzelne Tarife kann der Anbieter eine kostenlose Testphase anbieten. Dauer und Leistungsumfang ergeben sich aus der Tarifbeschreibung und der Bezahlseite. Für die Testphase ist die Angabe einer Zahlungsart erforderlich; eine Belastung erfolgt erst nach ihrem Ende. Jedes Kundenkonto kann die Testphase nur einmal nutzen.
 
 (2) Kündigt der Kunde während der Testphase, endet der Vertrag mit Zugang der Kündigung. Ab diesem Zeitpunkt entfällt der Zugriff auf die kostenpflichtigen Funktionen; Kosten entstehen nicht.
 
-(3) Kündigt der Kunde nicht, geht die Testphase mit ihrem Ablauf in ein kostenpflichtiges Abonnement zu dem in der Bestellübersicht genannten Preis und Abrechnungszeitraum über. Die erste Zahlung wird am Tag nach dem Ende der Testphase fällig.
+(3) Kündigt der Kunde nicht, geht die Testphase mit ihrem Ablauf in ein kostenpflichtiges Abonnement zu dem auf der Bezahlseite genannten Preis und Abrechnungszeitraum über. Die erste Zahlung wird am Tag nach dem Ende der Testphase fällig.
 
 § 5 Preise und Zahlung
 
@@ -217,7 +217,8 @@ const euro = (cent) =>
     currency: "EUR",
   });
 
-const anrede = (name) => (name ? `Hallo ${name},` : "Hallo,");
+const anrede = (name) =>
+  name ? `Guten Tag ${name},` : "Guten Tag,";
 
 const FUSS = `${ANBIETER_EINZEILIG}
 E-Mail: ${ANBIETER.email} · ${ANBIETER.website}`;
@@ -228,7 +229,8 @@ const zeilen = (paare) =>
     .map(([label, wert]) => `${label}: ${wert}`)
     .join("\n");
 
-// § 312f Abs. 2 BGB — Vertragsbestätigung mit allen Pflichtinformationen.
+// § 312f Abs. 2 BGB — Vertragsbestätigung mit allen Pflichtinformationen
+// (Art. 246a § 1 EGBGB) und den AGB samt Widerrufsbelehrung.
 function vertragsbestaetigung({
   name,
   tarif,
@@ -238,52 +240,49 @@ function vertragsbestaetigung({
   intervall = "month",
   vertragsschluss,
   testphaseBis,
+  vertragsnummer,
 }) {
   const woche = intervall === "week";
-  const periode = woche ? "Woche" : "Monat";
   const abo = woche ? "Wochenabonnement" : "Monatsabonnement";
+  const zeitraum = woche ? "Abrechnungswoche" : "Abrechnungsmonat";
   const leistungen =
     TARIF_LEISTUNGEN[priceId] || produktBeschreibung || `Schriftbot ${tarif}`;
-  const preis = `${euro(preisCent)} pro ${periode} (Endpreis; gemäß § 19 UStG wird keine Umsatzsteuer berechnet)`;
 
+  const preis = `${euro(preisCent)} je ${woche ? "Woche" : "Monat"}, im Voraus zahlbar. Endpreis; gemäß § 19 UStG wird keine Umsatzsteuer berechnet.`;
   const testphase = testphaseBis
-    ? `Kostenlos bis ${datumUhrzeit(testphaseBis)}. Kündigst du in der Testphase, endet der Vertrag sofort, und es entstehen keine Kosten. Kündigst du nicht, geht die Testphase in das kostenpflichtige ${abo} über; die erste Zahlung wird danach fällig.`
+    ? `Unentgeltlich bis ${datumUhrzeit(testphaseBis)}. Eine Kündigung während der Testphase beendet den Vertrag mit sofortiger Wirkung; es entstehen keine Kosten. Ohne Kündigung geht die Testphase mit ihrem Ablauf in das kostenpflichtige ${abo} über; die erste Zahlung wird dann fällig.`
     : null;
 
   return {
-    betreff: `Bestätigung deines Vertrags: Schriftbot ${tarif}`,
+    betreff: `Vertragsbestätigung – Schriftbot ${tarif}`,
     text: `${anrede(name)}
 
-vielen Dank für deine Bestellung. Hiermit bestätigen wir den Abschluss des folgenden Vertrags.
+hiermit bestätigen wir den Abschluss des folgenden Vertrags (§ 312f Abs. 2 BGB).
 
 ${zeilen([
-  ["Anbieter", `${ANBIETER_EINZEILIG}, E-Mail: ${ANBIETER.email}`],
-  ["Vertrag", `Schriftbot ${tarif}, ${abo}`],
-  ["Leistungen", leistungen],
-  ["Preis", preis],
-  ["Testphase", testphase],
+  ["Vertragsnummer", vertragsnummer],
   ["Vertragsschluss", datumUhrzeit(vertragsschluss)],
+  ["Anbieter", `${ANBIETER_EINZEILIG}, E-Mail: ${ANBIETER.email}`],
+  ["Vertragsgegenstand", `Schriftbot ${tarif}, ${abo}`],
+  ["Leistungsumfang", leistungen],
+  ["Entgelt", preis],
+  ["Testphase", testphase],
   [
     "Laufzeit",
-    woche
-      ? "eine Woche; das Abonnement verlängert sich automatisch um jeweils eine Woche, bis du kündigst"
-      : "ein Monat; das Abonnement verlängert sich automatisch um jeweils einen Monat, bis du kündigst",
+    `${woche ? "Eine Woche" : "Ein Monat"}. Der Vertrag verlängert sich jeweils um ${woche ? "eine weitere Woche" : "einen weiteren Monat"}, sofern er nicht gekündigt wird.`,
   ],
   [
     "Kündigung",
-    `jederzeit zum Ende des laufenden Abrechnungs${woche ? "woche" : "monats"}, ohne Anmeldung unter ${ANBIETER.website}/kuendigen oder per E-Mail an ${ANBIETER.email}`,
+    `Jederzeit zum Ende der laufenden ${zeitraum === "Abrechnungswoche" ? "Abrechnungswoche" : "Abrechnungsperiode"}, ohne Anmeldung unter ${ANBIETER.website}/kuendigen oder in Textform an ${ANBIETER.email}.`,
   ],
   [
-    "Widerruf",
-    `Du hast ein gesetzliches Widerrufsrecht von 14 Tagen ab Vertragsschluss, siehe die Widerrufsbelehrung in § 7 der AGB unten. Widerrufen kannst du auch online unter ${ANBIETER.website}/widerruf.`,
+    "Widerrufsrecht",
+    `Ihnen steht ein gesetzliches Widerrufsrecht von 14 Tagen ab Vertragsschluss zu. Einzelheiten enthält die Widerrufsbelehrung in § 7 der nachstehenden AGB. Der Widerruf kann auch online unter ${ANBIETER.website}/widerruf erklärt werden.`,
   ],
-  [
-    "Gewährleistung",
-    "Es gilt das gesetzliche Gewährleistungsrecht für digitale Dienstleistungen.",
-  ],
+  ["Gewährleistung", "Es gelten die gesetzlichen Vorschriften über Mängel digitaler Produkte (§§ 327d ff. BGB)."],
 ])}
 
-Nachfolgend erhältst du unsere Allgemeinen Geschäftsbedingungen einschließlich Widerrufsbelehrung und Muster-Widerrufsformular, die Bestandteil des Vertrags sind.
+Bestandteil dieses Vertrags sind die nachstehenden Allgemeinen Geschäftsbedingungen einschließlich Widerrufsbelehrung und Muster-Widerrufsformular. Bitte bewahren Sie diese E-Mail für Ihre Unterlagen auf.
 
 ────────────────────────────────────────
 ALLGEMEINE GESCHÄFTSBEDINGUNGEN
@@ -310,27 +309,27 @@ function kuendigungsbestaetigung({
   let ende;
   if (ungeklaert) {
     ende =
-      "Zu deinen Angaben konnten wir kein laufendes Abonnement automatisch zuordnen. Wir prüfen deine Kündigung und melden uns bei dir.";
+      "Ihren Angaben konnten wir kein laufendes Abonnement automatisch zuordnen. Wir prüfen die Kündigung und melden uns bei Ihnen.";
   } else if (sofortBeendet) {
-    ende = `Deine kostenlose Testphase und damit der Vertrag enden mit Eingang der Kündigung am ${datumUhrzeit(eingang)}. Es entstehen keine Kosten.`;
+    ende = `Die unentgeltliche Testphase und damit der Vertrag enden mit Zugang der Kündigung am ${datumUhrzeit(eingang)}. Es entstehen keine Kosten.`;
   } else {
     ende = vertragsende
-      ? `Der Vertrag endet am ${datum(vertragsende)}. Bis dahin kannst du Schriftbot wie gewohnt nutzen; danach wird nichts mehr abgebucht.`
-      : "Der Vertrag endet zum Ende des laufenden Abrechnungszeitraums. Bis dahin kannst du Schriftbot wie gewohnt nutzen.";
+      ? `Der Vertrag endet am ${datum(vertragsende)}. Bis dahin stehen Ihnen alle Leistungen zur Verfügung; weitere Zahlungen werden nicht fällig.`
+      : "Der Vertrag endet zum Ende des laufenden Abrechnungszeitraums. Bis dahin stehen Ihnen alle Leistungen zur Verfügung.";
   }
 
   return {
-    betreff: "Bestätigung deiner Kündigung",
+    betreff: "Kündigungsbestätigung – Schriftbot",
     text: `${anrede(name)}
 
-wir bestätigen den Eingang deiner Kündigung.
+hiermit bestätigen wir den Zugang Ihrer Kündigung (§ 312k Abs. 4 BGB).
 
 ${zeilen([
   ["Inhalt", "Kündigung des Schriftbot-Abonnements"],
   ["Name", name],
   ["E-Mail-Adresse", email],
   ["Anmerkung", anmerkung],
-  ["Eingang", datumUhrzeit(eingang)],
+  ["Zugang", datumUhrzeit(eingang)],
 ])}
 
 ${ende}
@@ -341,7 +340,8 @@ ${FUSS}
   };
 }
 
-// § 356a Abs. 4 BGB — Inhalt der Widerrufserklärung, Datum und Uhrzeit.
+// § 356a Abs. 4 BGB — Inhalt der Widerrufserklärung, Datum und Uhrzeit;
+// dazu, was daraufhin automatisch geschehen ist.
 function widerrufsbestaetigung({
   referenz,
   name,
@@ -350,27 +350,52 @@ function widerrufsbestaetigung({
   nachricht,
   eingang,
   testphaseBeendet,
+  sofortBeendet,
+  erstattetCent = 0,
+  verspaetetEnde,
+  offen,
 }) {
-  const weiter = testphaseBeendet
-    ? `Deine kostenlose Testphase und damit der Vertrag enden mit Eingang des Widerrufs am ${datumUhrzeit(eingang)}, ebenso der Zugang zu den Abo-Funktionen. Es entstehen keine Kosten.`
-    : "Wir prüfen deinen Widerruf. Zahlungen erstatten wir unverzüglich, spätestens binnen vierzehn Tagen ab Eingang der Erklärung, über das Zahlungsmittel, mit dem du bezahlt hast.";
+  const absaetze = [];
+  if (testphaseBeendet) {
+    absaetze.push(
+      `Die unentgeltliche Testphase und damit der Vertrag enden mit Zugang des Widerrufs am ${datumUhrzeit(eingang)}. Es entstehen keine Kosten.`
+    );
+  }
+  if (sofortBeendet) {
+    absaetze.push(
+      erstattetCent > 0
+        ? `Der Vertrag ist mit Zugang des Widerrufs beendet. Den Betrag von ${euro(erstattetCent)} haben wir heute über das ursprünglich verwendete Zahlungsmittel erstattet. Je nach Zahlungsart wird die Gutschrift innerhalb von 5 bis 10 Werktagen sichtbar.`
+        : "Der Vertrag ist mit Zugang des Widerrufs beendet. Zahlungen, die zu erstatten wären, lagen nicht vor."
+    );
+  }
+  if (verspaetetEnde) {
+    absaetze.push(
+      `Die Widerrufsfrist von 14 Tagen ab Vertragsschluss war bei Zugang bereits abgelaufen. Wir behandeln Ihre Erklärung daher als Kündigung: Der Vertrag endet am ${datum(verspaetetEnde)}, weitere Zahlungen werden nicht fällig.`
+    );
+  }
+  if (offen || absaetze.length === 0) {
+    absaetze.push(
+      "Wir prüfen Ihren Widerruf und melden uns bei Ihnen. Zu erstattende Zahlungen erhalten Sie spätestens binnen vierzehn Tagen ab Zugang der Erklärung über das ursprünglich verwendete Zahlungsmittel zurück."
+    );
+  }
+
   return {
-    betreff: "Eingangsbestätigung deines Widerrufs",
+    betreff: "Widerrufsbestätigung – Schriftbot",
     text: `${anrede(name)}
 
-wir bestätigen den Eingang deiner Widerrufserklärung.
+hiermit bestätigen wir den Zugang Ihrer Widerrufserklärung (§ 356a Abs. 4 BGB).
 
 ${zeilen([
   ["Referenznummer", referenz],
-  ["Eingang", datumUhrzeit(eingang)],
-  ["Erklärung", "Hiermit widerrufe ich den von mir abgeschlossenen Vertrag."],
+  ["Zugang", datumUhrzeit(eingang)],
+  ["Erklärung", "Widerruf des geschlossenen Vertrags"],
   ["Name", name],
   ["E-Mail-Adresse", email],
   ["Vertrag", vertrag],
   ["Nachricht", nachricht],
 ])}
 
-${weiter}
+${absaetze.join("\n\n")}
 
 ────────────────────────────────────────
 ${FUSS}
