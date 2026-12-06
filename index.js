@@ -125,7 +125,7 @@ app.post(
         const ab = abAusMetadata(session.metadata);
         if (ab) {
           const priceId = sessionWithItems.line_items.data[0].price.id;
-          const tarif = priceId === STRIPE_PRICE_JAHR ? "jahr" : "monat";
+          const tarif = WOCHE_PRICE_IDS.includes(priceId) ? "woche" : "monat";
           await zaehleAb(ab, {
             abgeschlossen: 1,
             [session.metadata?.testphase === "ja" ? `testphasen_${tarif}` : `kaeufe_${tarif}`]: 1,
@@ -746,7 +746,13 @@ app.post("/rewrite-text", async (req, res) => {
 // auch die erste nach der Testphase und alle Verlängerungen).
 // metrics/ab_tests → { <test>: { <A|B>: { feld: zahl } } }
 // =============================================================================
-const STRIPE_PRICE_JAHR = process.env.STRIPE_PRICE_JAHR || "";
+// Wochenpreise (Variante B): Starter 1,99 € mit 10 Downloads pro Woche
+// (Produkt-Metadata credits=10), Unlimited 2,99 € (isUnlimited=true).
+const WOCHE_PRICE_IDS = [
+  process.env.STRIPE_PRICE_WOCHE_STARTER || "price_1Ujffo49gql0qC52qsLKa4Bx", // Starter 1,99/Woche
+  process.env.STRIPE_PRICE_WOCHE_UNLIMITED || "price_1UjffJ49gql0qC52YECHLOCx", // Unlimited 2,99/Woche
+].filter(Boolean);
+const WOCHE_UNLIMITED_PRICE = process.env.STRIPE_PRICE_WOCHE_UNLIMITED || "price_1UjffJ49gql0qC52YECHLOCx";
 
 function abAusMetadata(meta) {
   const test = meta?.ab_test;
@@ -792,7 +798,7 @@ async function zaehleAbRechnung(invoice) {
 const TRIAL_DAYS = 7;
 const TRIAL_PRICE_IDS = [
   "price_1UCIXb49gql0qC52MBbmP1fx", // Unlimited Abo 3,99 (eigene Handschrift)
-  ...(STRIPE_PRICE_JAHR ? [STRIPE_PRICE_JAHR] : []), // Unlimited Jahr 19,99 (A/B-Test B)
+  ...(WOCHE_UNLIMITED_PRICE ? [WOCHE_UNLIMITED_PRICE] : []), // Unlimited Woche 2,99 (A/B-Test B)
 ];
 
 app.post("/create-checkout-session", async (req, res) => {
@@ -878,7 +884,7 @@ app.post("/create-checkout-session", async (req, res) => {
       "price_1TWfSw49gql0qC52RvoMi6b0", // Schriftbot Pass ABo (6,49) - ANker auf Schriftbot Unlimited
       "price_1TC3qW49gql0qC52CHtSeLWb", // Schriftbot Starter 2,99/moant
       "price_1UCIXb49gql0qC52MBbmP1fx", // NEU: Unlimited Abo 3,99 (eigene Handschrift)
-      ...(STRIPE_PRICE_JAHR ? [STRIPE_PRICE_JAHR] : []), // Unlimited Jahr 19,99
+      ...WOCHE_PRICE_IDS, // Starter 1,99 / Unlimited 2,99 pro Woche
     ];
 
     const isSubscription = subscriptionPriceIds.includes(priceId);
@@ -1057,6 +1063,7 @@ async function sendeVertragsbestaetigung(session, sessionWithItems, uid) {
       priceId: posten.price.id,
       produktBeschreibung: product.description,
       preisCent: posten.price.unit_amount,
+      intervall: posten.price.recurring?.interval || "month",
       vertragsschluss: session.created * 1000,
       testphaseBis,
     }),
@@ -1508,6 +1515,60 @@ app.get("/ratings-summary", async (req, res) => {
 });
 
 // =============================================================================
+// ÖFFENTLICHE BEWERTUNGEN (/bewertungen)
+// -----------------------------------------------------------------------------
+// Nur Kommentare, deren Verfasser beim Bewerten ausdrücklich zugestimmt hat
+// (oeffentlich: true, Datenschutzerklärung Ziffer 9), nur 4 und 5 Sterne.
+// Kein Name, keine E-Mail — Sterne, Text, Monat. Texte mit E-Mail-Adressen,
+// Links oder langen Zahlen bleiben trotzdem draußen. Durchschnitt und
+// Anzahl kommen von ALLEN Bewertungen (ratings-summary), damit die Auswahl
+// nicht mehr verspricht, als sie ist (§ 5b Abs. 3 UWG).
+// =============================================================================
+const PUBLIC_REVIEWS_TTL_MS = 60 * 60 * 1000;
+let publicReviewsCache = null;
+
+function zeigbarerText(text) {
+  const t = (text || "").trim().replace(/\s+/g, " ");
+  if (t.length < 15 || t.length > 500) return null;
+  if (/@|https?:|www\.|\d{5,}/i.test(t)) return null;
+  return t;
+}
+
+app.get("/public-reviews", async (req, res) => {
+  try {
+    if (!publicReviewsCache || Date.now() - publicReviewsCache.at > PUBLIC_REVIEWS_TTL_MS) {
+      const snap = await db
+        .collection("feedback")
+        .where("oeffentlich", "==", true)
+        .limit(1000)
+        .get();
+      const reviews = snap.docs
+        .map((d) => d.data())
+        .filter((f) => f.rating >= 4)
+        .map((f) => ({
+          rating: f.rating,
+          text: zeigbarerText(f.text),
+          zeit: f.timestamp?.toMillis?.() || 0,
+        }))
+        .filter((r) => r.text)
+        .sort((a, b) => b.zeit - a.zeit)
+        .slice(0, 200)
+        .map(({ rating, text, zeit }) => ({
+          rating,
+          text,
+          monat: zeit ? new Date(zeit).toISOString().slice(0, 7) : null,
+        }));
+      publicReviewsCache = { at: Date.now(), body: { reviews } };
+    }
+    res.set("Cache-Control", "public, max-age=600, s-maxage=3600");
+    res.json(publicReviewsCache.body);
+  } catch (err) {
+    console.error("Öffentliche Bewertungen fehlgeschlagen:", err);
+    res.status(500).json({ error: "Bewertungen nicht verfügbar" });
+  }
+});
+
+// =============================================================================
 // ADMIN-DASHBOARD (/admin auf der Seite)
 // -----------------------------------------------------------------------------
 // Alles auf einen Blick: Nutzer, Nutzung, Abos, Testphase, Widerrufe,
@@ -1788,7 +1849,7 @@ async function gratisAnalyse() {
 }
 
 function abAuswertung(site, abDoc) {
-  const test = "paywall1";
+  const test = "woche1";
   const zaehler = abDoc?.[test] || {};
   return {
     test,
@@ -1800,9 +1861,8 @@ function abAuswertung(site, abDoc) {
         gesehen,
         checkout: site[`ab_${test}_${v}_checkout`] || 0,
         abgeschlossen: z.abgeschlossen || 0,
-        testphasen: (z.testphasen_monat || 0) + (z.testphasen_jahr || 0),
-        kaeufe: (z.kaeufe_monat || 0) + (z.kaeufe_jahr || 0),
-        jahr: (z.testphasen_jahr || 0) + (z.kaeufe_jahr || 0),
+        testphasen: (z.testphasen_monat || 0) + (z.testphasen_woche || 0),
+        kaeufe: (z.kaeufe_monat || 0) + (z.kaeufe_woche || 0),
         zahlungen: z.zahlungen || 0,
         umsatzCent: z.umsatzCent || 0,
         centProGesehen: gesehen > 0 ? Math.round((z.umsatzCent || 0) / gesehen) : 0,

@@ -37,9 +37,9 @@ const AGB_TEXT = `§ 1 Geltungsbereich
 
 (2) Editor und Vorschau können ohne Abonnement unentgeltlich genutzt werden. Für das Herunterladen von Dateien ist ein Kundenkonto erforderlich. Der Anbieter kann angemeldeten Kunden ohne Abonnement eine begrenzte Zahl unentgeltlicher Downloads gewähren, etwa als Startguthaben. Ein Anspruch auf unentgeltliche Leistungen besteht nicht.
 
-(3) Kostenpflichtige Leistungen werden als Monatsabonnement in verschiedenen Tarifen angeboten. Der Leistungsumfang des jeweiligen Tarifs ergibt sich aus der Tarifbeschreibung auf der Website und der Bestellübersicht zum Zeitpunkt der Bestellung.
+(3) Kostenpflichtige Leistungen werden als Abonnement mit wöchentlicher oder monatlicher Abrechnung in verschiedenen Tarifen angeboten. Der Abrechnungszeitraum und der Leistungsumfang des jeweiligen Tarifs ergeben sich aus der Tarifbeschreibung auf der Website und der Bestellübersicht zum Zeitpunkt der Bestellung.
 
-(4) Ein Download berechtigt zum einmaligen Erzeugen und Herunterladen einer Datei. Das Kontingent eines Tarifs gilt jeweils für einen Abrechnungsmonat; nicht genutzte Downloads werden nicht in den Folgemonat übertragen. Downloads sind an das Kundenkonto gebunden, nicht übertragbar und nicht in Geld auszahlbar.
+(4) Ein Download berechtigt zum einmaligen Erzeugen und Herunterladen einer Datei. Das Kontingent eines Tarifs gilt jeweils für einen Abrechnungszeitraum; nicht genutzte Downloads werden nicht in den folgenden Abrechnungszeitraum übertragen. Downloads sind an das Kundenkonto gebunden, nicht übertragbar und nicht in Geld auszahlbar.
 
 (5) In Tarifen, die eine eigene Handschrift umfassen, kann der Kunde die Zeichen seiner Handschrift im Browser zeichnen. Der Anbieter erzeugt daraus eine Schrift, die der Kunde für die Dauer des Abonnements nutzen kann. Die Zeichnung bleibt im Kundenkonto gespeichert, bis der Kunde das Konto löscht, und steht bei einem erneuten Abschluss wieder zur Verfügung.
 
@@ -67,27 +67,27 @@ const AGB_TEXT = `§ 1 Geltungsbereich
 
 (2) Kündigt der Kunde während der Testphase, endet der Vertrag mit Zugang der Kündigung. Ab diesem Zeitpunkt entfällt der Zugriff auf die kostenpflichtigen Funktionen; Kosten entstehen nicht.
 
-(3) Kündigt der Kunde nicht, geht die Testphase mit ihrem Ablauf in ein kostenpflichtiges Monatsabonnement zu dem in der Bestellübersicht genannten Preis über. Die erste Zahlung wird am Tag nach dem Ende der Testphase fällig.
+(3) Kündigt der Kunde nicht, geht die Testphase mit ihrem Ablauf in ein kostenpflichtiges Abonnement zu dem in der Bestellübersicht genannten Preis und Abrechnungszeitraum über. Die erste Zahlung wird am Tag nach dem Ende der Testphase fällig.
 
 § 5 Preise und Zahlung
 
 (1) Es gelten die zum Zeitpunkt der Bestellung angegebenen Preise. Die Preise sind Endpreise. Als Kleinunternehmer im Sinne von § 19 UStG berechnet der Anbieter keine Umsatzsteuer und weist diese nicht aus.
 
-(2) Das Entgelt ist monatlich im Voraus zu zahlen, erstmals mit Vertragsschluss beziehungsweise nach Ablauf der Testphase. Die Zahlungsabwicklung erfolgt über den Zahlungsdienstleister Stripe Payments Europe, Ltd., Dublin, Irland. Die verfügbaren Zahlungsarten werden auf der Bezahlseite angezeigt.
+(2) Das Entgelt ist für jeden Abrechnungszeitraum (je nach Tarif eine Woche oder ein Monat) im Voraus zu zahlen, erstmals mit Vertragsschluss beziehungsweise nach Ablauf der Testphase. Die Zahlungsabwicklung erfolgt über den Zahlungsdienstleister Stripe Payments Europe, Ltd., Dublin, Irland. Die verfügbaren Zahlungsarten werden auf der Bezahlseite angezeigt.
 
 (3) Schlägt eine Zahlung fehl, kann der Anbieter den Zugang zu den kostenpflichtigen Funktionen bis zum Ausgleich des fälligen Betrags aussetzen.
 
 § 6 Laufzeit und Kündigung
 
-(1) Das Abonnement hat eine Laufzeit von einem Monat und verlängert sich jeweils um einen weiteren Monat, wenn es nicht gekündigt wird.
+(1) Das Abonnement hat eine Laufzeit von einem Abrechnungszeitraum (je nach Tarif eine Woche oder ein Monat) und verlängert sich jeweils um einen weiteren Abrechnungszeitraum, wenn es nicht gekündigt wird.
 
-(2) Der Kunde kann das Abonnement jederzeit ohne Angabe von Gründen kündigen. Die Kündigung wird zum Ende des laufenden Abrechnungsmonats wirksam; bis dahin bleibt der Zugang bestehen. Für die Testphase gilt § 4 Abs. 2.
+(2) Der Kunde kann das Abonnement jederzeit ohne Angabe von Gründen kündigen. Die Kündigung wird zum Ende des laufenden Abrechnungszeitraums wirksam; bis dahin bleibt der Zugang bestehen. Für die Testphase gilt § 4 Abs. 2.
 
 (3) Die Kündigung kann über die Kündigungsschaltfläche unter ${ANBIETER.website}/kuendigen ohne Anmeldung (§ 312k BGB) oder in Textform, etwa per E-Mail an ${ANBIETER.email}, erklärt werden. Der Anbieter bestätigt den Eingang der Kündigung unverzüglich in Textform.
 
 (4) Das Recht beider Parteien zur außerordentlichen Kündigung aus wichtigem Grund bleibt unberührt. Ein wichtiger Grund liegt für den Anbieter insbesondere bei einem schwerwiegenden Verstoß gegen § 9 vor.
 
-(5) Löscht der Kunde sein Kundenkonto, endet ein laufendes Abonnement mit sofortiger Wirkung. Eine anteilige Erstattung für den bereits bezahlten Abrechnungsmonat erfolgt in diesem Fall nicht; gesetzliche Ansprüche des Kunden bleiben unberührt.
+(5) Löscht der Kunde sein Kundenkonto, endet ein laufendes Abonnement mit sofortiger Wirkung. Eine anteilige Erstattung für den bereits bezahlten Abrechnungszeitraum erfolgt in diesem Fall nicht; gesetzliche Ansprüche des Kunden bleiben unberührt.
 
 § 7 Widerrufsrecht für Verbraucher
 
@@ -180,6 +180,15 @@ const TARIF_LEISTUNGEN = {
     "30 Downloads pro Abrechnungsmonat, alle Handschriften, ohne Wasserzeichen",
   price_1UCIXb49gql0qC52MBbmP1fx:
     "Unbegrenzte Downloads, alle Handschriften, ohne Wasserzeichen, Export als GoodNotes-Datei, eigene Handschrift",
+  // Wochentarife (A/B-Test, IDs aus der Umgebung)
+  ...((process.env.STRIPE_PRICE_WOCHE_STARTER || "price_1Ujffo49gql0qC52qsLKa4Bx") && {
+    [(process.env.STRIPE_PRICE_WOCHE_STARTER || "price_1Ujffo49gql0qC52qsLKa4Bx")]:
+      "10 Downloads pro Abrechnungswoche, alle Handschriften, ohne Wasserzeichen",
+  }),
+  ...((process.env.STRIPE_PRICE_WOCHE_UNLIMITED || "price_1UjffJ49gql0qC52YECHLOCx") && {
+    [(process.env.STRIPE_PRICE_WOCHE_UNLIMITED || "price_1UjffJ49gql0qC52YECHLOCx")]:
+      "Unbegrenzte Downloads, alle Handschriften, ohne Wasserzeichen, Export als GoodNotes-Datei, eigene Handschrift",
+  }),
 };
 
 const ZEITZONE = "Europe/Berlin";
@@ -226,15 +235,19 @@ function vertragsbestaetigung({
   priceId,
   produktBeschreibung,
   preisCent,
+  intervall = "month",
   vertragsschluss,
   testphaseBis,
 }) {
+  const woche = intervall === "week";
+  const periode = woche ? "Woche" : "Monat";
+  const abo = woche ? "Wochenabonnement" : "Monatsabonnement";
   const leistungen =
     TARIF_LEISTUNGEN[priceId] || produktBeschreibung || `Schriftbot ${tarif}`;
-  const preis = `${euro(preisCent)} pro Monat (Endpreis; gemäß § 19 UStG wird keine Umsatzsteuer berechnet)`;
+  const preis = `${euro(preisCent)} pro ${periode} (Endpreis; gemäß § 19 UStG wird keine Umsatzsteuer berechnet)`;
 
   const testphase = testphaseBis
-    ? `Kostenlos bis ${datumUhrzeit(testphaseBis)}. Kündigst du in der Testphase, endet der Vertrag sofort, und es entstehen keine Kosten. Kündigst du nicht, geht die Testphase in das kostenpflichtige Monatsabonnement über; die erste Zahlung wird danach fällig.`
+    ? `Kostenlos bis ${datumUhrzeit(testphaseBis)}. Kündigst du in der Testphase, endet der Vertrag sofort, und es entstehen keine Kosten. Kündigst du nicht, geht die Testphase in das kostenpflichtige ${abo} über; die erste Zahlung wird danach fällig.`
     : null;
 
   return {
@@ -245,18 +258,20 @@ vielen Dank für deine Bestellung. Hiermit bestätigen wir den Abschluss des fol
 
 ${zeilen([
   ["Anbieter", `${ANBIETER_EINZEILIG}, E-Mail: ${ANBIETER.email}`],
-  ["Vertrag", `Schriftbot ${tarif}, Monatsabonnement`],
+  ["Vertrag", `Schriftbot ${tarif}, ${abo}`],
   ["Leistungen", leistungen],
   ["Preis", preis],
   ["Testphase", testphase],
   ["Vertragsschluss", datumUhrzeit(vertragsschluss)],
   [
     "Laufzeit",
-    "ein Monat; das Abonnement verlängert sich automatisch um jeweils einen Monat, bis du kündigst",
+    woche
+      ? "eine Woche; das Abonnement verlängert sich automatisch um jeweils eine Woche, bis du kündigst"
+      : "ein Monat; das Abonnement verlängert sich automatisch um jeweils einen Monat, bis du kündigst",
   ],
   [
     "Kündigung",
-    `jederzeit zum Ende des laufenden Abrechnungsmonats, ohne Anmeldung unter ${ANBIETER.website}/kuendigen oder per E-Mail an ${ANBIETER.email}`,
+    `jederzeit zum Ende des laufenden Abrechnungs${woche ? "woche" : "monats"}, ohne Anmeldung unter ${ANBIETER.website}/kuendigen oder per E-Mail an ${ANBIETER.email}`,
   ],
   [
     "Widerruf",
@@ -301,7 +316,7 @@ function kuendigungsbestaetigung({
   } else {
     ende = vertragsende
       ? `Der Vertrag endet am ${datum(vertragsende)}. Bis dahin kannst du Schriftbot wie gewohnt nutzen; danach wird nichts mehr abgebucht.`
-      : "Der Vertrag endet zum Ende des laufenden Abrechnungsmonats. Bis dahin kannst du Schriftbot wie gewohnt nutzen.";
+      : "Der Vertrag endet zum Ende des laufenden Abrechnungszeitraums. Bis dahin kannst du Schriftbot wie gewohnt nutzen.";
   }
 
   return {
