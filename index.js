@@ -362,14 +362,18 @@ async function updateFirestoreUser(uid, data) {
   const currentData = doc.exists ? doc.data() : {};
   const currentCredits = currentData.credits || 0;
 
-  // Bei Unlimited: Immer 999999
-  // Bei Limited: Credits ADDIEREN (wichtig für Verlängerung!)
+  // Unlimited: immer 999999.
+  // Limitierter Tarif (Starter): bei jeder Verlängerung auf das Kontingent
+  // des neuen Zeitraums ZURÜCKSETZEN — ungenutzte Downloads verfallen (AGB).
+  // Beim Erstkauf addieren, damit übrige Gratis-Downloads erhalten bleiben.
   const newCredits = data.isUnlimited
     ? 999999
+    : data.isRenewal
+    ? data.creditsToAdd
     : currentCredits + data.creditsToAdd;
 
   console.log(
-    `📊 Credits: ${currentCredits} + ${data.creditsToAdd} = ${newCredits}`
+    `📊 Credits: ${currentCredits} → ${newCredits} (${data.isRenewal ? "Verlängerung" : "Erstkauf"})`
   );
 
   const updateData = {
@@ -1510,60 +1514,6 @@ app.get("/ratings-summary", async (req, res) => {
     res.json(ratingsCache.body);
   } catch (err) {
     console.error("Bewertungen konnten nicht gezählt werden:", err);
-    res.status(500).json({ error: "Bewertungen nicht verfügbar" });
-  }
-});
-
-// =============================================================================
-// ÖFFENTLICHE BEWERTUNGEN (/bewertungen)
-// -----------------------------------------------------------------------------
-// Nur Kommentare, deren Verfasser beim Bewerten ausdrücklich zugestimmt hat
-// (oeffentlich: true, Datenschutzerklärung Ziffer 9), nur 4 und 5 Sterne.
-// Kein Name, keine E-Mail — Sterne, Text, Monat. Texte mit E-Mail-Adressen,
-// Links oder langen Zahlen bleiben trotzdem draußen. Durchschnitt und
-// Anzahl kommen von ALLEN Bewertungen (ratings-summary), damit die Auswahl
-// nicht mehr verspricht, als sie ist (§ 5b Abs. 3 UWG).
-// =============================================================================
-const PUBLIC_REVIEWS_TTL_MS = 60 * 60 * 1000;
-let publicReviewsCache = null;
-
-function zeigbarerText(text) {
-  const t = (text || "").trim().replace(/\s+/g, " ");
-  if (t.length < 15 || t.length > 500) return null;
-  if (/@|https?:|www\.|\d{5,}/i.test(t)) return null;
-  return t;
-}
-
-app.get("/public-reviews", async (req, res) => {
-  try {
-    if (!publicReviewsCache || Date.now() - publicReviewsCache.at > PUBLIC_REVIEWS_TTL_MS) {
-      const snap = await db
-        .collection("feedback")
-        .where("oeffentlich", "==", true)
-        .limit(1000)
-        .get();
-      const reviews = snap.docs
-        .map((d) => d.data())
-        .filter((f) => f.rating >= 4)
-        .map((f) => ({
-          rating: f.rating,
-          text: zeigbarerText(f.text),
-          zeit: f.timestamp?.toMillis?.() || 0,
-        }))
-        .filter((r) => r.text)
-        .sort((a, b) => b.zeit - a.zeit)
-        .slice(0, 200)
-        .map(({ rating, text, zeit }) => ({
-          rating,
-          text,
-          monat: zeit ? new Date(zeit).toISOString().slice(0, 7) : null,
-        }));
-      publicReviewsCache = { at: Date.now(), body: { reviews } };
-    }
-    res.set("Cache-Control", "public, max-age=600, s-maxage=3600");
-    res.json(publicReviewsCache.body);
-  } catch (err) {
-    console.error("Öffentliche Bewertungen fehlgeschlagen:", err);
     res.status(500).json({ error: "Bewertungen nicht verfügbar" });
   }
 });
