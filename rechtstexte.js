@@ -305,6 +305,7 @@ function kuendigungsbestaetigung({
   vertragsende,
   sofortBeendet,
   ungeklaert,
+  pruefung, // { link, testphase } — ohne Anmeldung eingereicht
 }) {
   let ende;
   if (ungeklaert) {
@@ -316,6 +317,21 @@ function kuendigungsbestaetigung({
     ende = vertragsende
       ? `Der Vertrag endet am ${datum(vertragsende)}. Bis dahin stehen Ihnen alle Leistungen zur Verfügung; weitere Zahlungen werden nicht fällig.`
       : "Der Vertrag endet zum Ende des laufenden Abrechnungszeitraums. Bis dahin stehen Ihnen alle Leistungen zur Verfügung.";
+    if (pruefung?.testphase) {
+      ende = vertragsende
+        ? `Die unentgeltliche Testphase endet am ${datum(vertragsende)}, danach wird nichts abgebucht. Es entstehen keine Kosten.`
+        : "Die unentgeltliche Testphase endet zu ihrem regulären Ende, danach wird nichts abgebucht. Es entstehen keine Kosten.";
+    }
+  }
+  if (pruefung?.link) {
+    ende += `
+
+Diese Kündigung wurde ohne Anmeldung über schriftbot.com eingereicht. ${
+      pruefung.testphase
+        ? "Möchten Sie die Testphase sofort beenden, oder haben Sie die Kündigung nicht selbst erklärt und möchten sie zurücknehmen? Beides geht hier:"
+        : "Haben Sie die Kündigung nicht selbst erklärt, können Sie sie hier zurücknehmen:"
+    }
+${pruefung.link}`;
   }
 
   return {
@@ -354,8 +370,17 @@ function widerrufsbestaetigung({
   erstattetCent = 0,
   verspaetetEnde,
   offen,
+  pruefung, // { link, geplant } — ohne Anmeldung eingereicht
 }) {
   const absaetze = [];
+  if (pruefung?.link) {
+    absaetze.push(
+      `Der Widerruf wurde ohne Anmeldung über schriftbot.com eingereicht. Zum Schutz vor Missbrauch setzen wir ihn am ${datum(pruefung.geplant)} automatisch um: Der Vertrag endet dann, Zahlungen erstatten wir über das ursprünglich verwendete Zahlungsmittel. Bis dahin bleibt Ihr Zugang bestehen.
+
+Über diesen Link können Sie den Widerruf sofort umsetzen lassen oder — falls Sie ihn nicht selbst erklärt haben — zurücknehmen:
+${pruefung.link}`
+    );
+  }
   if (testphaseBeendet) {
     absaetze.push(
       `Die unentgeltliche Testphase und damit der Vertrag enden mit Zugang des Widerrufs am ${datumUhrzeit(eingang)}. Es entstehen keine Kosten.`
@@ -373,7 +398,7 @@ function widerrufsbestaetigung({
       `Die Widerrufsfrist von 14 Tagen ab Vertragsschluss war bei Zugang bereits abgelaufen. Wir behandeln Ihre Erklärung daher als Kündigung: Der Vertrag endet am ${datum(verspaetetEnde)}, weitere Zahlungen werden nicht fällig.`
     );
   }
-  if (offen || absaetze.length === 0) {
+  if (!pruefung && (offen || absaetze.length === 0)) {
     absaetze.push(
       "Wir prüfen Ihren Widerruf und melden uns bei Ihnen. Zu erstattende Zahlungen erhalten Sie spätestens binnen vierzehn Tagen ab Zugang der Erklärung über das ursprünglich verwendete Zahlungsmittel zurück."
     );

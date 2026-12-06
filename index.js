@@ -50,6 +50,113 @@ app.use((req, res, next) => {
 // Ohne das sähen alle Anfragen aus wie ein einziger Anschluss.
 app.set("trust proxy", true);
 
+// =============================================================================
+// SCHUTZ VOR MISSBRAUCH: Ratenbegrenzung
+// -----------------------------------------------------------------------------
+// Bewusst im Speicher, nicht in Firestore: Ein Zähler in Firestore kostet
+// selbst bei jeder Anfrage Lese- und Schreibvorgänge — genau das, was er
+// schützen soll. Auf Vercel hat jede Instanz ihren eigenen Speicher, die
+// Grenzen gelten also je Instanz. Das reicht gegen Skripte und Spam; harte
+// Obergrenzen (z. B. E-Mails pro Tag) liegen zusätzlich in Firestore.
+// =============================================================================
+const zaehler = new Map(); // schluessel -> { start, n }
+let letztesAufraeumen = 0;
+
+function erlaubt(schluessel, max, fensterMs) {
+  const jetzt = Date.now();
+  if (zaehler.size > 5000 && jetzt - letztesAufraeumen > 60 * 1000) {
+    letztesAufraeumen = jetzt;
+    for (const [k, e] of zaehler) {
+      if (jetzt - e.start > e.fenster) zaehler.delete(k);
+    }
+  }
+  const e = zaehler.get(schluessel);
+  if (!e || jetzt - e.start >= fensterMs) {
+    zaehler.set(schluessel, { start: jetzt, n: 1, fenster: fensterMs });
+    return true;
+  }
+  if (e.n >= max) return false;
+  e.n += 1;
+  return true;
+}
+
+// Vercel setzt x-real-ip selbst; ein vom Browser mitgeschickter Wert wird
+// dort überschrieben.
+function clientIp(req) {
+  return String(req.headers["x-real-ip"] || req.ip || req.socket?.remoteAddress || "?")
+    .split(",")[0]
+    .trim();
+}
+
+function begrenzung(name, max, fensterMs) {
+  return (req, res, next) => {
+    if (erlaubt(`${name}:${clientIp(req)}`, max, fensterMs)) return next();
+    res.set("Retry-After", String(Math.ceil(fensterMs / 1000)));
+    return res
+      .status(429)
+      .json({ error: "Zu viele Anfragen. Bitte versuche es später noch einmal." });
+  };
+}
+
+const MINUTE = 60 * 1000;
+const STUNDE = 60 * MINUTE;
+const TAG = 24 * STUNDE;
+
+// Grundschutz für alles außer dem Stripe-Webhook (den schickt Stripe, und
+// eine abgelehnte Zustellung würde nur wiederholt).
+const grundschutz = begrenzung("alle", 300, 5 * MINUTE);
+app.use((req, res, next) =>
+  req.path.startsWith("/webhook") ? next() : grundschutz(req, res, next)
+);
+
+// =============================================================================
+// E-MAILS AUS FORMULAREN (Kündigung, Widerruf) — begrenzt
+// -----------------------------------------------------------------------------
+// Ohne Grenze könnte jeder über die Formulare beliebig viele E-Mails an
+// beliebige Adressen auslösen: Belästigung Dritter und das Gmail-Limit
+// (ca. 500/Tag) wäre schnell erreicht — dann kämen auch Vertrags-
+// bestätigungen nicht mehr an. Deshalb:
+//   - je Empfängeradresse höchstens 3 am Tag (im Speicher),
+//   - insgesamt höchstens 200 am Tag (metrics/mail_tag in Firestore,
+//     1 Lese- + 1 Schreibvorgang je Formular-Mail).
+// Vertragsbestätigungen aus dem Webhook laufen nicht hierüber.
+// =============================================================================
+const FORMULAR_MAILS_JE_ADRESSE = 3;
+const FORMULAR_MAILS_GESAMT = 200;
+
+async function formularMailKontingent() {
+  const tag = new Date().toISOString().slice(0, 10);
+  const ref = db.collection("metrics").doc("mail_tag");
+  try {
+    return await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const n = snap.exists && snap.data().tag === tag ? snap.data().anzahl || 0 : 0;
+      if (n >= FORMULAR_MAILS_GESAMT) return false;
+      tx.set(ref, { tag, anzahl: n + 1 });
+      return true;
+    });
+  } catch (err) {
+    // Firestore nicht erreichbar: lieber die (gesetzlich geschuldete)
+    // Bestätigung schicken. Die Grenze je Adresse und je IP greift weiter.
+    console.error("⚠️ Mail-Kontingent nicht prüfbar:", err.message);
+    return true;
+  }
+}
+
+async function sendeFormularMail(mail) {
+  const an = String(mail.an || "").trim().toLowerCase();
+  if (!an) return { ok: false, fehler: "keine-empfaengeradresse" };
+  if (!erlaubt(`mail:${an}`, FORMULAR_MAILS_JE_ADRESSE, TAG)) {
+    console.warn("✋ Mail-Grenze je Adresse erreicht");
+    return { ok: false, fehler: "limit-adresse" };
+  }
+  if (!(await formularMailKontingent())) {
+    console.warn("✋ Tagesgrenze für Formular-Mails erreicht");
+    return { ok: false, fehler: "limit-tag" };
+  }
+  return sendeMail(mail);
+}
+
 app.post(
   "/webhook",
   express.raw({ type: "application/json" }),
@@ -532,7 +639,7 @@ function accountKey(uid) {
   return crypto.createHash("sha256").update(`schriftbot:uid:${uid}`).digest("hex");
 }
 
-app.post("/claim-free-downloads", async (req, res) => {
+app.post("/claim-free-downloads", begrenzung("gratis", 20, STUNDE), async (req, res) => {
   const uid = await uidFromOptionalToken(req);
   if (!uid) return res.status(401).json({ error: "Nicht autorisiert" });
 
@@ -601,8 +708,10 @@ app.post("/claim-free-downloads", async (req, res) => {
 // Abbuchung, die dort steht, genau einmal und nur kurz danach.
 // =============================================================================
 const REFUND_WINDOW_MS = 15 * 60 * 1000;
+const RUECKBUCHUNGEN_JE_TAG = 3;
+const RUECKBUCHUNG_FENSTER_MS = 24 * 60 * 60 * 1000;
 
-app.post("/spend-download-credit", async (req, res) => {
+app.post("/spend-download-credit", begrenzung("abbuchen", 300, STUNDE), async (req, res) => {
   const uid = await uidFromOptionalToken(req);
   if (!uid) return res.status(401).json({ error: "Nicht autorisiert" });
 
@@ -646,7 +755,7 @@ app.post("/spend-download-credit", async (req, res) => {
   }
 });
 
-app.post("/refund-download-credit", async (req, res) => {
+app.post("/refund-download-credit", begrenzung("zurueck", 30, STUNDE), async (req, res) => {
   const uid = await uidFromOptionalToken(req);
   if (!uid) return res.status(401).json({ error: "Nicht autorisiert" });
 
@@ -668,8 +777,24 @@ app.post("/refund-download-credit", async (req, res) => {
         return { refunded: false, reason: "unknown-debit" };
       }
 
+      // Ob ein Download „fehlgeschlagen“ ist, meldet der Browser. Ohne
+      // Obergrenze ließe sich nach jedem erfolgreichen Download zurückbuchen
+      // — ein Credit für beliebig viele Dateien. Echte Fehlschläge sind
+      // selten; 3 am Tag reichen dafür.
+      const jetzt = Date.now();
+      const rueckbuchungen = (data.rueckbuchungen || []).filter(
+        (t) => jetzt - t < RUECKBUCHUNG_FENSTER_MS
+      );
+      if (!data.isUnlimited && rueckbuchungen.length >= RUECKBUCHUNGEN_JE_TAG) {
+        tx.update(userRef, {
+          [`openDebits.${debitId}`]: admin.firestore.FieldValue.delete(),
+        });
+        return { refunded: false, reason: "limit" };
+      }
+
       const update = {
         [`openDebits.${debitId}`]: admin.firestore.FieldValue.delete(),
+        rueckbuchungen: [...rueckbuchungen, jetzt],
       };
       if (!data.isUnlimited) {
         update.credits = admin.firestore.FieldValue.increment(1);
@@ -767,14 +892,23 @@ const TRIAL_PRICE_IDS = [
   ...(WOCHE_UNLIMITED_PRICE ? [WOCHE_UNLIMITED_PRICE] : []), // Unlimited Woche 2,99 (A/B-Test B)
 ];
 
-app.post("/create-checkout-session", async (req, res) => {
+app.post("/create-checkout-session", begrenzung("checkout", 20, STUNDE), async (req, res) => {
   try {
-    console.log("📥 Checkout Request:", req.body);
+    console.log("📥 Checkout Request:", req.body?.priceId, req.body?.trial === true ? "(Testphase)" : "");
     const { uid, email, priceId, widerrufsverzicht, consent, trial } = req.body;
     const ab = abAusMetadata({
       ab_test: req.body?.ab?.test,
       ab_variante: req.body?.ab?.variante,
     });
+
+    // Ist ein Token dabei (neuere Seitenstände), muss die uid dazu passen.
+    // Ältere, noch offene Tabs schicken keins — die laufen vorerst weiter.
+    if (req.headers.authorization) {
+      const tokenUid = await uidFromOptionalToken(req);
+      if (!tokenUid || tokenUid !== uid) {
+        return res.status(401).json({ error: "Nicht autorisiert" });
+      }
+    }
 
     // 1. Validierung
     if (!priceId || !uid || !email) {
@@ -1037,6 +1171,18 @@ async function uidFromOptionalToken(req) {
   }
 }
 
+// uid UND die (von Google bestätigte) E-Mail des Tokens.
+async function tokenNutzer(req) {
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) return null;
+  try {
+    const d = await admin.auth().verifyIdToken(authHeader.slice(7));
+    return { uid: d.uid, email: (d.email || "").toLowerCase() || null };
+  } catch {
+    return null;
+  }
+}
+
 // =============================================================================
 // BESTÄTIGUNGS-E-MAILS (Vertrag, Kündigung, Widerruf)
 // =============================================================================
@@ -1051,9 +1197,9 @@ async function emailZuUid(uid) {
   }
 }
 
-async function sendeKuendigungsbestaetigung({ uid, email, ...rest }) {
+async function sendeKuendigungsbestaetigung({ uid, email, begrenzt, ...rest }) {
   const an = email || (await emailZuUid(uid));
-  return sendeMail({
+  return (begrenzt ? sendeFormularMail : sendeMail)({
     an,
     ...kuendigungsbestaetigung({ email: an, ...rest }),
   });
@@ -1116,6 +1262,7 @@ async function protokolliereFehlgeschlageneKuendigung(daten) {
   // Auch eine Kündigung, die sich nicht automatisch zuordnen ließ, ist
   // zugegangen und wird bestätigt (§ 312k Abs. 4 BGB).
   const mail = await sendeKuendigungsbestaetigung({
+    begrenzt: true,
     uid: daten.uid,
     email: daten.email,
     name: daten.name,
@@ -1157,35 +1304,78 @@ async function beendeTestphaseSofort(sub, metadata) {
   }
 }
 
-app.post("/cancel-subscription", async (req, res) => {
-  const { email, name, note } = req.body || {};
+// -----------------------------------------------------------------------------
+// Ohne Anmeldung reicht eine E-Mail-Adresse — und die kennt auch, wer dem
+// Inhaber schaden will. Deshalb (seit 06.12.2026):
+//   - Angemeldet (Google-Token): sofort und vollständig umgesetzt, wie bisher.
+//     Gesucht wird nur am eigenen Konto bzw. an der E-Mail des Tokens.
+//   - Ohne Anmeldung: Die Kündigung ist mit dem Klick zugegangen (§ 312k) und
+//     wird so umgesetzt, dass sie umkehrbar bleibt — Abo endet zum
+//     Laufzeitende, auch eine Testphase erst zu ihrem regulären Ende (es wird
+//     nichts abgebucht). Die Bestätigung geht an die E-Mail des Stripe-
+//     Kunden, also an den Inhaber, mit einem Link: Testphase sofort beenden
+//     oder — wenn er es nicht war — alles zurücknehmen (siehe /antrag).
+// -----------------------------------------------------------------------------
+const SEITE = "https://schriftbot.com";
+
+function sha256(text) {
+  return crypto.createHash("sha256").update(String(text)).digest("hex");
+}
+
+async function legeAntragAn(daten) {
+  const token = crypto.randomBytes(24).toString("hex");
+  const ref = await db.collection("antraege").add({
+    ...daten,
+    status: "offen",
+    tokenHash: sha256(token),
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+  return { id: ref.id, link: `${SEITE}/antrag?id=${ref.id}&t=${token}` };
+}
+
+// Stripe-Kunden zu einer Anfrage: angemeldet nur das eigene Konto (oder die
+// bestätigte E-Mail des Tokens), sonst die eingegebene Adresse.
+async function kundenFuer({ nutzer, email }) {
+  const ids = new Set();
+  if (nutzer) {
+    const doc = await db.collection("users").doc(nutzer.uid).get();
+    const cid = doc.exists ? doc.data().stripeCustomerId : null;
+    if (cid) ids.add(cid);
+    if (ids.size === 0 && nutzer.email) {
+      const c = await stripe.customers.list({ email: nutzer.email, limit: 10 });
+      c.data.forEach((k) => ids.add(k.id));
+    }
+  } else if (email) {
+    const c = await stripe.customers.list({ email, limit: 10 });
+    c.data.forEach((k) => ids.add(k.id));
+  }
+  return [...ids];
+}
+
+const istEmail = (x) => typeof x === "string" && x.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x);
+const kurz = (x, n) => (typeof x === "string" ? x.slice(0, n) : null) || null;
+
+app.post("/cancel-subscription", begrenzung("kuendigen", 5, STUNDE), async (req, res) => {
+  const email = istEmail(req.body?.email) ? req.body.email.trim() : null;
+  const name = kurz(req.body?.name, 200);
+  const note = kurz(req.body?.note, 1000);
   let uid = null;
   let customerIds = [];
   try {
-    uid = await uidFromOptionalToken(req);
+    const nutzer = await tokenNutzer(req);
+    uid = nutzer?.uid || null;
 
-    // 1. Stripe-Customer(s) ermitteln
-    if (uid) {
-      const userDoc = await db.collection("users").doc(uid).get();
-      const cid = userDoc.exists ? userDoc.data().stripeCustomerId : null;
-      if (cid) customerIds.push(cid);
+    if (!nutzer && !email) {
+      return res.status(400).json({
+        error: "Bitte gib die E-Mail-Adresse an, mit der du dein Abo abgeschlossen hast.",
+      });
     }
 
-    if (customerIds.length === 0) {
-      if (!email) {
-        return res.status(400).json({
-          error:
-            "Bitte gib die E-Mail-Adresse an, mit der du dein Abo abgeschlossen hast.",
-        });
-      }
-      const customers = await stripe.customers.list({ email, limit: 10 });
-      customerIds = customers.data.map((c) => c.id);
-    }
+    customerIds = await kundenFuer({ nutzer, email });
 
     if (customerIds.length === 0) {
       await protokolliereFehlgeschlageneKuendigung({
-        uid, email: email || null, name: name || null, note: note || null,
-        grund: "kein-konto",
+        uid, email, name, note, grund: "kein-konto",
       });
       return res.status(404).json({
         error:
@@ -1193,97 +1383,103 @@ app.post("/cancel-subscription", async (req, res) => {
       });
     }
 
-    // 2. Aktive Subscriptions zum Laufzeitende kündigen — außer Testphasen
-    // mit der Regel „Kündigung beendet sofort": die enden jetzt.
+    const receivedAt = new Date().toISOString();
     let canceledCount = 0;
     let endDate = null;
     let sofortBeendet = false;
+    const geaendert = []; // für „zurücknehmen“: { id, testSofort }
 
     for (const customerId of customerIds) {
-      const subs = await findActiveSubscriptions(customerId);
-      for (const sub of subs) {
+      for (const sub of await findActiveSubscriptions(customerId)) {
         const canceledMeta = {
           ...sub.metadata,
-          canceled_via: uid ? "app_button" : "public_form",
-          canceled_at: new Date().toISOString(),
+          canceled_via: nutzer ? "app_button" : "public_form",
+          canceled_at: receivedAt,
         };
+        const testSofort =
+          sub.status === "trialing" && sub.metadata?.testphase_kuendigung === "sofort";
 
-        if (
-          sub.status === "trialing" &&
-          sub.metadata?.testphase_kuendigung === "sofort"
-        ) {
+        if (testSofort && nutzer) {
           await beendeTestphaseSofort(sub, canceledMeta);
           canceledCount += 1;
           sofortBeendet = true;
-          endDate = new Date().toISOString();
+          endDate = receivedAt;
           continue;
         }
 
+        const warSchon = sub.cancel_at_period_end === true;
         const updated = await stripe.subscriptions.update(sub.id, {
           cancel_at_period_end: true,
           metadata: canceledMeta,
         });
         canceledCount += 1;
-        // In der Testphase endet es mit der Testphase; sonst zum Ende der
-        // Abrechnungsperiode (seit API-Version 2025 am Abo-Posten).
+        if (!warSchon) geaendert.push({ id: sub.id, testSofort });
         const ende =
           updated.status === "trialing" && updated.trial_end
             ? updated.trial_end
-            : updated.items?.data?.[0]?.current_period_end ??
-              updated.current_period_end;
+            : updated.items?.data?.[0]?.current_period_end ?? updated.current_period_end;
         if (ende) endDate = new Date(ende * 1000).toISOString();
       }
     }
 
-    // 3. Zeitpunkt für die Eingangsbestätigung. Ein Datensatz wird nur bei
-    // einem Fehlschlag angelegt (siehe unten), nicht bei jeder Kündigung.
-    const receivedAt = new Date().toISOString();
-
-    if (uid) {
-      await db.collection("users").doc(uid).set(
-        {
-          cancelRequestedAt: receivedAt,
-          cancelAtPeriodEnd: !sofortBeendet,
-        },
-        { merge: true }
-      );
-    }
-
     if (canceledCount === 0) {
       await protokolliereFehlgeschlageneKuendigung({
-        uid, email: email || null, name: name || null, note: note || null,
-        customerIds,
+        uid, email, name, note, customerIds,
         grund: "kein-aktives-abo",
         stripeStatus: await abosBeiStripe(customerIds),
       });
       return res.status(404).json({
-        error:
-          "Es wurde kein aktives Abonnement gefunden. Möglicherweise ist es bereits gekündigt.",
+        error: "Es wurde kein aktives Abonnement gefunden. Möglicherweise ist es bereits gekündigt.",
       });
     }
 
-    // Bestätigung in Textform (§ 312k Abs. 4 BGB). Schlägt der Versand
-    // fehl, steht die Kündigung trotzdem — sie wird nur zum Nachholen
-    // vermerkt.
-    const mail = await sendeKuendigungsbestaetigung({
-      uid,
-      email,
-      name,
-      anmerkung: note,
-      eingang: receivedAt,
-      vertragsende: endDate,
-      sofortBeendet,
+    if (uid) {
+      await db.collection("users").doc(uid).set(
+        { cancelRequestedAt: receivedAt, cancelAtPeriodEnd: !sofortBeendet },
+        { merge: true }
+      );
+    }
+
+    // Ohne Anmeldung: Link für den Inhaber.
+    let pruefung = null;
+    if (!nutzer && geaendert.length) {
+      const antrag = await legeAntragAn({
+        typ: "kuendigung",
+        email,
+        name,
+        customerIds,
+        subs: geaendert,
+        receivedAt,
+      });
+      pruefung = {
+        link: antrag.link,
+        testphase: geaendert.some((g) => g.testSofort),
+      };
+    }
+
+    // Bestätigung in Textform (§ 312k Abs. 4 BGB) — ohne Anmeldung an die
+    // Adresse des Stripe-Kunden, nicht an eine beliebige Eingabe.
+    const an = nutzer
+      ? email || nutzer.email
+      : (await stripe.customers.retrieve(customerIds[0]))?.email || email;
+    const mail = await sendeFormularMail({
+      an,
+      ...kuendigungsbestaetigung({
+        email: an,
+        name,
+        anmerkung: note,
+        eingang: receivedAt,
+        vertragsende: endDate,
+        sofortBeendet,
+        pruefung,
+      }),
     });
     if (!mail.ok) {
       await db
         .collection("cancellations")
         .add({
           status: "bestaetigung-fehlgeschlagen",
-          uid,
-          email: email || null,
-          name: name || null,
-          customerIds,
-          endDate,
+          uid, email, name, customerIds, endDate,
           bestaetigung: mail,
           receivedAt,
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -1296,18 +1492,17 @@ app.post("/cancel-subscription", async (req, res) => {
       receivedAt,
       canceledCount,
       sofortBeendet,
+      pruefung: Boolean(pruefung),
+      testphaseWartet: Boolean(pruefung?.testphase),
     });
   } catch (err) {
     console.error("❌ Fehler bei /cancel-subscription:", err);
     await protokolliereFehlgeschlageneKuendigung({
-      uid, email: email || null, name: name || null, note: note || null,
-      customerIds,
+      uid, email, name, note, customerIds,
       grund: "fehler",
       fehler: fehlerText(err),
     });
-    return res
-      .status(500)
-      .json({ error: "Kündigung fehlgeschlagen: " + err.message });
+    return res.status(500).json({ error: "Kündigung fehlgeschlagen. Bitte versuche es erneut oder schreib an schriftbot@gmail.com." });
   }
 });
 
@@ -1353,18 +1548,7 @@ async function erstatteZahlungenSeit(customerId, seitSek) {
   return erstattetCent;
 }
 
-async function setzeWiderrufUm({ uid, email }) {
-  const customerIds = [];
-  if (uid) {
-    const userDoc = await db.collection("users").doc(uid).get();
-    const cid = userDoc.exists ? userDoc.data().stripeCustomerId : null;
-    if (cid) customerIds.push(cid);
-  }
-  if (customerIds.length === 0 && email) {
-    const customers = await stripe.customers.list({ email, limit: 10 });
-    customerIds.push(...customers.data.map((c) => c.id));
-  }
-
+async function setzeWiderrufUm({ customerIds }) {
   const ergebnis = {
     testphaseBeendet: false,
     sofortBeendet: false,
@@ -1412,12 +1596,63 @@ async function setzeWiderrufUm({ uid, email }) {
   return ergebnis;
 }
 
-app.post("/withdraw-contract", async (req, res) => {
-  try {
-    const { email, name, orderInfo, message } = req.body || {};
-    const uid = await uidFromOptionalToken(req);
+// Ohne Anmeldung wird ein Widerruf nicht sofort umgesetzt (Abo-Ende und
+// Erstattung lassen sich nicht zurückdrehen), sondern frühestens nach
+// WIDERRUF_WARTEZEIT_MS — oder sofort, wenn der Inhaber den Link in der
+// Mail bestätigt. Der Widerruf ist trotzdem mit dem Klick zugegangen; die
+// Erstattungsfrist von 14 Tagen bleibt weit eingehalten.
+const WIDERRUF_WARTEZEIT_MS = 24 * 60 * 60 * 1000;
+// Der Cron (vercel.json) läuft täglich um 05:00 UTC.
+function naechsterLauf(abMs) {
+  const d = new Date(abMs);
+  const lauf = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 5, 0, 0);
+  return lauf >= abMs ? lauf : lauf + 24 * 60 * 60 * 1000;
+}
 
-    if (!email && !uid) {
+async function fuehreWiderrufAus(withdrawalId, customerIds, mailDaten) {
+  const ref = db.collection("withdrawals").doc(withdrawalId);
+  let ergebnis = null;
+  let umsetzungFehler = null;
+  try {
+    ergebnis = await setzeWiderrufUm({ customerIds });
+    await ref.update({
+      status: ergebnis.abosGefunden ? "umgesetzt" : "kein_abo",
+      testphaseBeendet: ergebnis.testphaseBeendet,
+      sofortBeendet: ergebnis.sofortBeendet,
+      erstattetCent: ergebnis.erstattetCent,
+      verspaetetEnde: ergebnis.verspaetetEnde,
+      umgesetztAt: new Date().toISOString(),
+    });
+  } catch (e) {
+    console.error("❌ Widerruf nicht automatisch umgesetzt:", e);
+    umsetzungFehler = fehlerText(e);
+    await ref.update({ status: "fehler", umsetzungFehler }).catch(() => {});
+  }
+  const mail = await sendeMail({
+    an: mailDaten.email,
+    ...widerrufsbestaetigung({
+      ...mailDaten,
+      testphaseBeendet: Boolean(ergebnis?.testphaseBeendet),
+      sofortBeendet: Boolean(ergebnis?.sofortBeendet),
+      erstattetCent: ergebnis?.erstattetCent || 0,
+      verspaetetEnde: ergebnis?.verspaetetEnde || null,
+      offen: Boolean(umsetzungFehler) || (ergebnis && !ergebnis.abosGefunden),
+    }),
+  });
+  await ref.update({ bestaetigung: mail }).catch(() => {});
+  return { ergebnis, umsetzungFehler };
+}
+
+app.post("/withdraw-contract", begrenzung("widerruf", 5, STUNDE), async (req, res) => {
+  try {
+    const email = istEmail(req.body?.email) ? req.body.email.trim() : null;
+    const name = kurz(req.body?.name, 200);
+    const orderInfo = kurz(req.body?.orderInfo, 500);
+    const message = kurz(req.body?.message, 2000);
+    const nutzer = await tokenNutzer(req);
+    const uid = nutzer?.uid || null;
+
+    if (!email && !nutzer) {
       return res.status(400).json({
         error: "Bitte gib die E-Mail-Adresse deiner Bestellung an.",
       });
@@ -1425,75 +1660,238 @@ app.post("/withdraw-contract", async (req, res) => {
 
     const receivedAt = new Date().toISOString();
     const ref = await db.collection("withdrawals").add({
-      uid: uid || null,
-      email: email || null,
-      name: name || null,
-      orderInfo: orderInfo || null,
-      message: message || null,
+      uid,
+      email,
+      name,
+      orderInfo,
+      message,
+      angemeldet: Boolean(nutzer),
       status: "eingegangen",
       receivedAt,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
+    console.log(`📩 Widerruf eingegangen (${ref.id})${nutzer ? " angemeldet" : ""}`);
 
-    console.log(`📩 Widerruf eingegangen (${ref.id}) von ${email || uid}`);
+    const customerIds = await kundenFuer({ nutzer, email });
+    let aktiv = 0;
+    for (const cid of customerIds) aktiv += (await findActiveSubscriptions(cid)).length;
 
-    // Schlägt das fehl, ist der Widerruf trotzdem eingegangen — der Vermerk
-    // im Dashboard zeigt, dass noch etwas offen ist.
-    let ergebnis = null;
-    let umsetzungFehler = null;
-    try {
-      ergebnis = await setzeWiderrufUm({ uid, email });
-      await ref.update({
-        status: ergebnis.abosGefunden ? "umgesetzt" : "kein_abo",
-        testphaseBeendet: ergebnis.testphaseBeendet,
-        sofortBeendet: ergebnis.sofortBeendet,
-        erstattetCent: ergebnis.erstattetCent,
-        verspaetetEnde: ergebnis.verspaetetEnde,
-      });
-    } catch (e) {
-      console.error("❌ Widerruf nicht automatisch umgesetzt:", e);
-      umsetzungFehler = fehlerText(e);
-      await ref
-        .update({ status: "fehler", umsetzungFehler })
-        .catch(() => {});
-    }
-    const testphaseBeendet = Boolean(ergebnis?.testphaseBeendet);
+    const kundenMail = customerIds.length
+      ? (await stripe.customers.retrieve(customerIds[0]))?.email || null
+      : null;
+    const empfaenger = nutzer ? email || nutzer.email : kundenMail || email;
+    const mailDaten = {
+      referenz: ref.id,
+      name,
+      email: empfaenger,
+      vertrag: orderInfo,
+      nachricht: message,
+      eingang: receivedAt,
+    };
 
-    // Eingangsbestätigung auf dauerhaftem Datenträger (§ 356a Abs. 4 BGB):
-    // Inhalt der Erklärung, Datum und Uhrzeit des Eingangs.
-    const empfaenger = email || (await emailZuUid(uid));
-    const mail = await sendeMail({
-      an: empfaenger,
-      ...widerrufsbestaetigung({
-        referenz: ref.id,
-        name,
-        email: empfaenger,
-        vertrag: orderInfo,
-        nachricht: message,
-        eingang: receivedAt,
-        testphaseBeendet,
+    // Angemeldet oder nichts Laufendes zu beenden: sofort, wie bisher.
+    if (nutzer || aktiv === 0) {
+      let ergebnis = null;
+      if (aktiv === 0) {
+        // Nichts zu beenden: nur Eingang bestätigen, „wir prüfen“.
+        await ref.update({ status: "kein_abo" });
+        const mail = await sendeFormularMail({
+          an: empfaenger,
+          ...widerrufsbestaetigung({ ...mailDaten, offen: true }),
+        });
+        await ref.update({ bestaetigung: mail }).catch(() => {});
+      } else {
+        ({ ergebnis } = await fuehreWiderrufAus(ref.id, customerIds, mailDaten));
+      }
+      return res.json({
+        success: true,
+        reference: ref.id,
+        receivedAt,
+        testphaseBeendet: Boolean(ergebnis?.testphaseBeendet),
         sofortBeendet: Boolean(ergebnis?.sofortBeendet),
         erstattetCent: ergebnis?.erstattetCent || 0,
         verspaetetEnde: ergebnis?.verspaetetEnde || null,
-        offen: Boolean(umsetzungFehler) || (ergebnis && !ergebnis.abosGefunden),
-      }),
+      });
+    }
+
+    // Ohne Anmeldung: vormerken, Inhaber per Mail fragen.
+    const ausfuehrenAb = Date.now() + WIDERRUF_WARTEZEIT_MS;
+    const geplant = naechsterLauf(ausfuehrenAb);
+    const antrag = await legeAntragAn({
+      typ: "widerruf",
+      withdrawalId: ref.id,
+      customerIds,
+      mailDaten,
+      receivedAt,
+      ausfuehrenAb,
+    });
+    await ref.update({ status: "wartet_auf_bestaetigung", antragId: antrag.id, geplant: new Date(geplant).toISOString() });
+    const mail = await sendeFormularMail({
+      an: empfaenger,
+      ...widerrufsbestaetigung({ ...mailDaten, pruefung: { link: antrag.link, geplant } }),
     });
     await ref.update({ bestaetigung: mail }).catch(() => {});
-    // Zusätzlich zeigt die Seite Referenznummer und Zeitpunkt an.
     return res.json({
       success: true,
       reference: ref.id,
       receivedAt,
-      testphaseBeendet,
-      sofortBeendet: Boolean(ergebnis?.sofortBeendet),
-      erstattetCent: ergebnis?.erstattetCent || 0,
-      verspaetetEnde: ergebnis?.verspaetetEnde || null,
+      pruefung: true,
+      geplant: new Date(geplant).toISOString(),
     });
   } catch (err) {
     console.error("❌ Fehler bei /withdraw-contract:", err);
-    return res
-      .status(500)
-      .json({ error: "Widerruf konnte nicht übermittelt werden: " + err.message });
+    return res.status(500).json({
+      error: "Widerruf konnte nicht übermittelt werden. Bitte versuche es erneut oder schreib an schriftbot@gmail.com.",
+    });
+  }
+});
+
+// =============================================================================
+// /antrag — der Link aus der Mail (Seite schriftbot.com/antrag)
+// -----------------------------------------------------------------------------
+// Bewusst POST mit Knopf auf der Seite statt eines direkten GET-Links:
+// Mail-Scanner (z. B. Outlook Safe Links) rufen Links vorab auf und hätten
+// sonst Kündigungen bestätigt oder zurückgenommen.
+// =============================================================================
+async function ladeAntrag(id, token) {
+  if (typeof id !== "string" || !/^[A-Za-z0-9]{10,40}$/.test(id)) return null;
+  if (typeof token !== "string" || !/^[0-9a-f]{48}$/.test(token)) return null;
+  const snap = await db.collection("antraege").doc(id).get();
+  if (!snap.exists) return null;
+  const a = Buffer.from(snap.data().tokenHash || "", "hex");
+  const b = Buffer.from(sha256(token), "hex");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  return snap;
+}
+
+// Status atomar von „offen“ weiterschalten — verhindert doppeltes Ausführen
+// (zwei Klicks, Klick und Cron gleichzeitig).
+async function uebernimm(ref, neu) {
+  return db.runTransaction(async (tx) => {
+    const s = await tx.get(ref);
+    if (!s.exists || s.data().status !== "offen") return false;
+    tx.update(ref, { status: neu, [`${neu}At`]: new Date().toISOString() });
+    return true;
+  });
+}
+
+app.post("/antrag", begrenzung("antrag", 30, STUNDE), async (req, res) => {
+  try {
+    const { id, t, aktion } = req.body || {};
+    const snap = await ladeAntrag(id, t);
+    if (!snap) return res.status(404).json({ error: "Dieser Link ist ungültig." });
+    const a = snap.data();
+
+    if (aktion === "info") {
+      return res.json({
+        typ: a.typ,
+        status: a.status,
+        receivedAt: a.receivedAt,
+        geplant: a.ausfuehrenAb ? new Date(naechsterLauf(a.ausfuehrenAb)).toISOString() : null,
+        testphase: (a.subs || []).some((x) => x.testSofort),
+      });
+    }
+
+    if (a.typ === "kuendigung") {
+      if (aktion === "bestaetigen") {
+        if (!(await uebernimm(snap.ref, "bestaetigt"))) {
+          return res.status(409).json({ error: "Das wurde schon erledigt.", status: a.status });
+        }
+        let sofortBeendet = false;
+        for (const x of a.subs || []) {
+          if (!x.testSofort) continue;
+          const sub = await stripe.subscriptions.retrieve(x.id);
+          if (sub.status === "trialing") {
+            await beendeTestphaseSofort(sub, { ...sub.metadata, sofort_bestaetigt_at: new Date().toISOString() });
+            sofortBeendet = true;
+          }
+        }
+        return res.json({ ok: true, status: "bestaetigt", sofortBeendet });
+      }
+      if (aktion === "zuruecknehmen") {
+        if (!(await uebernimm(snap.ref, "zurueckgenommen"))) {
+          return res.status(409).json({ error: "Das lässt sich nicht mehr zurücknehmen.", status: a.status });
+        }
+        let zurueck = 0;
+        for (const x of a.subs || []) {
+          const sub = await stripe.subscriptions.retrieve(x.id);
+          if (["active", "trialing", "past_due"].includes(sub.status) && sub.cancel_at_period_end) {
+            await stripe.subscriptions.update(sub.id, {
+              cancel_at_period_end: false,
+              metadata: { canceled_via: "", canceled_at: "", kuendigung_zurueckgenommen_at: new Date().toISOString() },
+            });
+            zurueck += 1;
+          }
+        }
+        console.log(`↩️ Kündigung ${snap.id} zurückgenommen (${zurueck} Abo)`);
+        return res.json({ ok: true, status: "zurueckgenommen", zurueck });
+      }
+    }
+
+    if (a.typ === "widerruf") {
+      if (aktion === "bestaetigen") {
+        if (!(await uebernimm(snap.ref, "ausgefuehrt"))) {
+          return res.status(409).json({ error: "Das wurde schon erledigt.", status: a.status });
+        }
+        const { ergebnis, umsetzungFehler } = await fuehreWiderrufAus(a.withdrawalId, a.customerIds, a.mailDaten);
+        return res.json({
+          ok: !umsetzungFehler,
+          status: "ausgefuehrt",
+          testphaseBeendet: Boolean(ergebnis?.testphaseBeendet),
+          sofortBeendet: Boolean(ergebnis?.sofortBeendet),
+          erstattetCent: ergebnis?.erstattetCent || 0,
+          verspaetetEnde: ergebnis?.verspaetetEnde || null,
+        });
+      }
+      if (aktion === "zuruecknehmen") {
+        if (!(await uebernimm(snap.ref, "zurueckgenommen"))) {
+          return res.status(409).json({ error: "Der Widerruf ist schon umgesetzt.", status: a.status });
+        }
+        await db.collection("withdrawals").doc(a.withdrawalId)
+          .update({ status: "zurueckgenommen", zurueckgenommenAt: new Date().toISOString() })
+          .catch(() => {});
+        console.log(`↩️ Widerruf ${a.withdrawalId} zurückgenommen`);
+        return res.json({ ok: true, status: "zurueckgenommen" });
+      }
+    }
+
+    return res.status(400).json({ error: "Unbekannte Aktion" });
+  } catch (err) {
+    console.error("❌ Fehler bei /antrag:", err);
+    return res.status(500).json({ error: "Das hat nicht geklappt. Bitte versuche es erneut." });
+  }
+});
+
+// Täglich (vercel.json): vorgemerkte Widerrufe ohne Rückmeldung umsetzen.
+// Ist CRON_SECRET gesetzt, schickt Vercel es mit. Ohne ist der Aufruf
+// trotzdem harmlos — er setzt nur um, was ohnehin fällig ist — und wird
+// auf einmal in 10 Minuten begrenzt. Lesevorgänge: so viele, wie offene
+// Widerrufe warten (meist keiner).
+app.get("/cron/widerrufe", begrenzung("cron", 1, 10 * MINUTE), async (req, res) => {
+  const geheim = process.env.CRON_SECRET;
+  if (geheim && req.headers.authorization !== `Bearer ${geheim}`) {
+    return res.status(401).json({ error: "Nicht autorisiert" });
+  }
+  try {
+    const snap = await db
+      .collection("antraege")
+      .where("typ", "==", "widerruf")
+      .where("status", "==", "offen")
+      .limit(50)
+      .get();
+    let ausgefuehrt = 0;
+    for (const d of snap.docs) {
+      const a = d.data();
+      if (!(a.ausfuehrenAb <= Date.now())) continue;
+      if (!(await uebernimm(d.ref, "ausgefuehrt"))) continue;
+      await fuehreWiderrufAus(a.withdrawalId, a.customerIds, a.mailDaten);
+      ausgefuehrt += 1;
+    }
+    console.log(`⏰ Cron Widerrufe: ${snap.size} offen, ${ausgefuehrt} umgesetzt`);
+    res.json({ offen: snap.size, ausgefuehrt });
+  } catch (err) {
+    console.error("❌ Cron Widerrufe:", err);
+    res.status(500).json({ error: "Fehler" });
   }
 });
 
