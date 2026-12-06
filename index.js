@@ -85,7 +85,10 @@ app.post(
         );
 
         const product = sessionWithItems.line_items.data[0].price.product;
-        const creditsToAdd = parseInt(product.metadata.credits || "0");
+        const creditsToAdd = downloadsFuer(
+          sessionWithItems.line_items.data[0].price.id,
+          product
+        );
         const isUnlimited = product.metadata.isUnlimited === "true";
         const hasPREMIUM = product.metadata.hasPREMIUM === "true";
         const planName = product.metadata.planName || product.name;
@@ -243,7 +246,11 @@ app.post(
           }
 
           const product = await stripe.products.retrieve(productId);
-          const creditsToAdd = parseInt(product.metadata.credits || "0");
+          const rechnungsPreis =
+            lineItem?.pricing?.price_details?.price ||
+            lineItem?.price?.id ||
+            lineItem?.plan?.id;
+          const creditsToAdd = downloadsFuer(rechnungsPreis, product);
           const isUnlimited = product.metadata.isUnlimited === "true";
           const planName = product.metadata.planName || product.name;
 
@@ -796,6 +803,19 @@ const WOCHE_PRICE_IDS = [
   process.env.STRIPE_PRICE_WOCHE_STARTER || "price_1Ujffo49gql0qC52qsLKa4Bx", // Starter 1,99/Woche
   process.env.STRIPE_PRICE_WOCHE_UNLIMITED || "price_1UjffJ49gql0qC52YECHLOCx", // Unlimited 2,99/Woche
 ].filter(Boolean);
+// Downloads pro Zeitraum: Der Wochen-Starter bekommt fest 10 — unabhängig
+// von der Produkt-Metadata in Stripe (dort stand 30; teilen sich Wochen-
+// und Monatspreis ein Produkt, kann eine Zahl nicht für beide stimmen).
+// Alle anderen Tarife wie bisher aus product.metadata.credits.
+const DOWNLOADS_JE_PREIS = {
+  [process.env.STRIPE_PRICE_WOCHE_STARTER || "price_1Ujffo49gql0qC52qsLKa4Bx"]: 10,
+};
+function downloadsFuer(priceId, product) {
+  if (priceId && DOWNLOADS_JE_PREIS[priceId] != null) {
+    return DOWNLOADS_JE_PREIS[priceId];
+  }
+  return parseInt(product?.metadata?.credits || "0");
+}
 const WOCHE_UNLIMITED_PRICE = process.env.STRIPE_PRICE_WOCHE_UNLIMITED || "price_1UjffJ49gql0qC52YECHLOCx";
 
 function abAusMetadata(meta) {
