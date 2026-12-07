@@ -2046,32 +2046,50 @@ function aufteilen(site, feld) {
   return { alt: Math.max(0, gesamt - neu), neu };
 }
 
-// Testphasen eines Preises bei Stripe: gestartet, läuft noch, bezahlt.
-// Rechnungen werden nur für beendete Abos nachgeschlagen — ein aktives Abo
-// nach der Testphase hat seine erste Rechnung schon bezahlt.
+// Kalendertag in deutscher Zeit (YYYY-MM-DD) zu einem Stripe-Zeitstempel.
+const berlinTag = (ms) => new Date(ms).toLocaleDateString("sv-SE", { timeZone: "Europe/Berlin" });
+
+// Testphasen eines Preises bei Stripe: gestartet (gesamt und pro Tag), läuft
+// noch, bezahlt. Rechnungen werden nur für beendete Abos nachgeschlagen — ein
+// aktives Abo nach der Testphase hat seine erste Rechnung schon bezahlt.
+// Fehler werfen nicht: Sie stehen in z.fehler, damit ein Angebot nicht das
+// ganze Dashboard mitreißt.
 async function testphasenBeiStripe(priceId) {
-  const z = { gestartet: 0, laeuft: 0, bezahlt: 0 };
+  const z = { gestartet: 0, laeuft: 0, bezahlt: 0, proTag: {}, fehler: null };
   if (!priceId) return z;
   const nachzusehen = [];
-  for await (const sub of stripe.subscriptions.list({
-    price: priceId,
-    status: "all",
-    limit: 100,
-  })) {
-    if (!sub.trial_start) continue;
-    z.gestartet++;
-    if (sub.status === "trialing") z.laeuft++;
-    else if (sub.status === "active") z.bezahlt++;
-    else nachzusehen.push(sub.id);
+  try {
+    for await (const sub of stripe.subscriptions.list({
+      price: priceId,
+      status: "all",
+      limit: 100,
+    })) {
+      if (!sub.trial_start) continue;
+      z.gestartet++;
+      const tag = berlinTag(sub.trial_start * 1000);
+      z.proTag[tag] = (z.proTag[tag] || 0) + 1;
+      if (sub.status === "trialing") z.laeuft++;
+      else if (sub.status === "active") z.bezahlt++;
+      else nachzusehen.push(sub.id);
+    }
+  } catch (err) {
+    console.error("Admin: Abos bei Stripe:", err);
+    z.fehler = `Abos: ${err?.message || err}`;
+    return z;
   }
-  for (let i = 0; i < nachzusehen.length; i += 10) {
-    const treffer = await Promise.all(
-      nachzusehen.slice(i, i + 10).map(async (id) => {
-        const inv = await stripe.invoices.list({ subscription: id, status: "paid", limit: 5 });
-        return inv.data.some((x) => x.amount_paid > 0);
-      })
-    );
-    z.bezahlt += treffer.filter(Boolean).length;
+  try {
+    for (let i = 0; i < nachzusehen.length; i += 5) {
+      const treffer = await Promise.all(
+        nachzusehen.slice(i, i + 5).map(async (id) => {
+          const inv = await stripe.invoices.list({ subscription: id, status: "paid", limit: 5 });
+          return inv.data.some((x) => x.amount_paid > 0);
+        })
+      );
+      z.bezahlt += treffer.filter(Boolean).length;
+    }
+  } catch (err) {
+    console.error("Admin: Rechnungen bei Stripe:", err);
+    z.fehler = `Rechnungen: ${err?.message || err}`;
   }
   return z;
 }
@@ -2084,30 +2102,46 @@ app.get("/admin/dashboard", async (req, res) => {
   try {
     if (!adminCache || Date.now() - adminCache.at > ADMIN_TTL_MS) {
       const [siteSnap, alt, neu] = await Promise.all([
-        db.collection("metrics").doc("site_stats").get(),
+        db.collection("metrics").doc("site_stats").get().catch((err) => {
+          console.error("Admin: site_stats:", err);
+          return null;
+        }),
         testphasenBeiStripe(TRIAL_PRICE_IDS[0]),
         testphasenBeiStripe(WOCHE_UNLIMITED_PRICE),
       ]);
-      const site = siteSnap.data() || {};
+      const site = siteSnap?.data?.() || {};
       const gezeigt = aufteilen(site, "trial_offer_shown");
       const geklickt = aufteilen(site, "trial_offer_clicked");
-      adminCache = {
-        at: Date.now(),
-        body: {
-          stand: new Date().toISOString(),
-          neuAb: NEUES_ANGEBOT_AB,
-          angebote: [
-            { name: "3 Tage gratis (Wochenabo)", gezeigt: gezeigt.neu, geklickt: geklickt.neu, ...neu },
-            { name: "7 Tage gratis (Monatsabo)", gezeigt: gezeigt.alt, geklickt: geklickt.alt, ...alt },
-          ],
-        },
+      const jetzt = Date.now();
+      const heute = berlinTag(jetzt);
+      const gestern = berlinTag(jetzt - 24 * 60 * 60 * 1000);
+      const zeile = (name, gz, gk, s) => ({
+        name,
+        gezeigt: gz,
+        geklickt: gk,
+        ...s,
+        heute: s.proTag[heute] || 0,
+        gestern: s.proTag[gestern] || 0,
+      });
+      const body = {
+        stand: new Date(jetzt).toISOString(),
+        neuAb: NEUES_ANGEBOT_AB,
+        heute,
+        gestern,
+        angebote: [
+          zeile("3 Tage gratis (Wochenabo)", gezeigt.neu, geklickt.neu, neu),
+          zeile("7 Tage gratis (Monatsabo)", gezeigt.alt, geklickt.alt, alt),
+        ],
       };
+      // Mit Fehlern nur kurz merken, damit der nächste Aufruf es neu versucht.
+      const fehlerhaft = !siteSnap || alt.fehler || neu.fehler;
+      adminCache = { at: fehlerhaft ? jetzt - ADMIN_TTL_MS + 60 * 1000 : jetzt, body };
     }
     res.set("Cache-Control", "no-store");
     res.json(adminCache.body);
   } catch (err) {
     console.error("Admin-Zahlen fehlgeschlagen:", err);
-    res.status(500).json({ error: "Zahlen nicht verfügbar" });
+    res.status(500).json({ error: `Zahlen nicht verfügbar: ${err?.message || err}` });
   }
 });
 // =============================================================================
